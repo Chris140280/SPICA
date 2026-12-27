@@ -1,0 +1,148 @@
+"""SPICA - Survey Pipeline for Identifying Celestial Anomalies
+
+Einstiegspunkt mit Kommandozeile:
+
+  py run_spica.py scan --start 1000 --anzahl 10     # 10 Kacheln ab ID 1000 scannen
+  py run_spica.py scan --start 0 --anzahl 50 --worker 4 --nside 64
+  py run_spica.py verify --katalog simbad            # offene SIMBAD-Abgleiche nachholen
+  py run_spica.py cutouts --limit 20                 # Vorschaubilder fuer Top-20-Kandidaten
+  py run_spica.py var --id 42                        # Variabilitaet eines Kandidaten pruefen
+  py run_spica.py report                             # HTML/CSV-Report erzeugen
+  py run_spica.py status                             # Statistik der Datenbank anzeigen
+  py run_spica.py gui                                # grafische Oberflaeche (oder: py spica_gui.py)
+"""
+
+#
+# SPICA - Survey Pipeline for Identifying Celestial Anomalies
+# Copyright (C) 2026 CHFDev - Christian Franke
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+import argparse
+import logging
+import sys
+
+from spica.config import SpicaConfig
+from spica.crawler import Crawler
+from spica.db import Datenbank
+from spica.report import erstelle_report
+from spica.gui import richtung_logging_ein
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="spica",
+        description="SPICA - Survey Pipeline for Identifying Celestial Anomalies",
+    )
+    parser.add_argument("--nside", type=int, default=None,
+                        help="HEALPix nside (Default: 64)")
+    parser.add_argument("--datenbank", type=str, default=None,
+                        help="Pfad zur SQLite-Datenbank (Default: data/spica.db)")
+    parser.add_argument("--verbose", action="store_true", help="DEBUG-Ausgaben")
+
+    sub = parser.add_subparsers(dest="befehl", required=True)
+
+    p_scan = sub.add_parser("scan", help="Kacheln scannen")
+    p_scan.add_argument("--start", type=int, default=0, help="erste Kachel-ID")
+    p_scan.add_argument("--anzahl", type=int, default=None,
+                        help="Anzahl Kacheln (Default: alle ab start)")
+    p_scan.add_argument("--worker", type=int, default=None,
+                        help="parallele Worker (Default: config, 1 = seriell)")
+
+    p_verify = sub.add_parser("verify", help="Offene Katalog-Abgleiche nachholen")
+    p_verify.add_argument("--katalog", choices=["simbad", "gaia", "ned",
+                                                "allwise", "twomass", "sdss"],
+                          default="simbad")
+    p_verify.add_argument("--limit", type=int, default=500)
+
+    p_cutouts = sub.add_parser("cutouts",
+                               help="Vorschaubilder fuer eine Shortlist laden")
+    p_cutouts.add_argument("--limit", type=int, default=20,
+                           help="Anzahl hellster Kandidaten (Default: 20)")
+
+    p_var = sub.add_parser("var", help="Variabilitaet eines Kandidaten pruefen")
+    p_var.add_argument("--id", type=int, required=True, help="Kandidaten-ID aus der DB")
+
+    sub.add_parser("report", help="HTML/CSV-Report erzeugen")
+    sub.add_parser("status", help="Datenbank-Statistik anzeigen")
+    sub.add_parser("gui", help="Grafische Oberflaeche starten")
+
+    args = parser.parse_args()
+
+    config = SpicaConfig()
+    if args.nside is not None:
+        config.nside = args.nside
+    if args.datenbank is not None:
+        config.datenbank_pfad = args.datenbank
+
+    richtung_logging_ein(config)
+    logging.getLogger("spica").setLevel(
+        logging.DEBUG if args.verbose else logging.INFO)
+
+    if args.befehl == "gui":
+        from spica.gui import main as gui_main
+        gui_main()
+        return
+
+    if args.befehl == "status":
+        db = Datenbank(config.datenbank_pfad)
+        for schluessel, wert in db.statistik().items():
+            print(f"{schluessel:32s} {wert}")
+        db.close()
+        return
+
+    if args.befehl == "report":
+        db = Datenbank(config.datenbank_pfad)
+        pfad = erstelle_report(config, db)
+        db.close()
+        print(f"Report geschrieben: {pfad}")
+        return
+
+    crawler = Crawler(config)
+    try:
+        if args.befehl == "scan":
+            worker = args.worker or config.worker_anzahl
+            print(f"SPICA Scan: nside={config.nside}, Kacheln ab {args.start}"
+                  + (f", max {args.anzahl}" if args.anzahl else ", alle")
+                  + f", Worker={worker}")
+            print(f"Suchradius pro Kachel: {crawler.raster.suchradius.value:.3f} deg")
+            crawler.scan_parallel(start=args.start, anzahl=args.anzahl,
+                                  worker_anzahl=worker)
+        elif args.befehl == "verify":
+            crawler.verify(katalog=args.katalog, limit=args.limit)
+        elif args.befehl == "cutouts":
+            erfolg = crawler.cutouts_fuer_shortlist(limit=args.limit)
+            print(f"Cutouts gespeichert: {erfolg}")
+        elif args.befehl == "var":
+            ergebnis = crawler.pruefe_variabilitaet(args.id)
+            print(f"Kandidat {args.id}: "
+                  f"{'VARIABEL' if ergebnis.get('variabel') else 'nicht variabel'} "
+                  f"(max std={ergebnis.get('max_std', 0):.2f} mag, "
+                  f"{ergebnis.get('n_epochen', 0)} Epochen)")
+            for band, d in ergebnis.get("baender", {}).items():
+                print(f"  {band}: n={d['n']} std={d['std']:.3f} "
+                      f"min={d['min']:.2f} max={d['max']:.2f}")
+    finally:
+        crawler.db.close()
+
+    print("Fertig. Statistik:")
+    db = Datenbank(config.datenbank_pfad)
+    for schluessel, wert in db.statistik().items():
+        print(f"  {schluessel:32s} {wert}")
+    db.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

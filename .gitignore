@@ -1,0 +1,19 @@
+# Laufzeiten
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyInstaller-Build-Artefakte
+build/
+dist/
+
+# Installer-Ausgabe (Setup-EXE wird als Release-Asset angehaengt,
+# nicht ins Git committed)
+installer/
+
+# SPICA-Daten (lokale Datenbank, Cutouts, Reports)
+data/
+
+# Einmal-Testdateien
+_probe.py
+_test_cutout.jpg

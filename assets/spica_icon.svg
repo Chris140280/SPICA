@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img">
+  <title>SPICA - Survey Pipeline for Identifying Celestial Anomalies</title>
+  <desc>Vektor-Icon der SPICA-Himmelsdurchmusterungs-Pipeline: HEALPix-Kachelgitter, Hauptstern mit Beugungsspikes und Fadenkreuz um eine Anomalie. Ersteller: CHFDev - Christian Franke.</desc>
+  <metadata>Ersteller: CHFDev - Christian Franke</metadata>
+
+  <defs>
+    <radialGradient id="hintergrund" cx="46%" cy="38%" r="80%">
+      <stop offset="0%" stop-color="#142350"/>
+      <stop offset="55%" stop-color="#0b1330"/>
+      <stop offset="100%" stop-color="#05070f"/>
+    </radialGradient>
+    <radialGradient id="sternGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#bfe9ff" stop-opacity="0.85"/>
+      <stop offset="45%" stop-color="#5fb8ff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#5fb8ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="anomalieGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffd9a0" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#ffb454" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wortmarke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#b9cdf2"/>
+    </linearGradient>
+    <clipPath id="iconClip">
+      <rect x="0" y="0" width="512" height="512" rx="112"/>
+    </clipPath>
+    <filter id="weich" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#iconClip)">
+    <!-- Nachthimmel -->
+    <rect x="0" y="0" width="512" height="512" fill="url(#hintergrund)"/>
+
+    <!-- HEALPix-Kachelgitter (Rautenlattice) -->
+    <g stroke="#22335f" stroke-width="2" opacity="0.35">
+      <path d="M-128 -512 L640 256 M-128 -320 L640 448 M-128 -128 L640 640 M-128 64 L640 832 M-128 256 L640 1024"/>
+      <path d="M-128 256 L640 -512 M-128 448 L640 -320 M-128 640 L640 -128 M-128 832 L640 64 M-128 1024 L640 256"/>
+    </g>
+
+    <!-- Hintergrundsterne -->
+    <g fill="#9db4e6">
+      <circle cx="86" cy="92" r="2.5" opacity="0.8"/>
+      <circle cx="140" cy="52" r="1.8" opacity="0.5"/>
+      <circle cx="408" cy="66" r="2.2" opacity="0.7"/>
+      <circle cx="452" cy="180" r="1.6" opacity="0.5"/>
+      <circle cx="64" cy="228" r="2" opacity="0.6"/>
+      <circle cx="118" cy="300" r="1.5" opacity="0.45"/>
+      <circle cx="46" cy="352" r="2.4" opacity="0.7"/>
+      <circle cx="196" cy="86" r="1.6" opacity="0.5"/>
+      <circle cx="300" cy="52" r="2" opacity="0.6"/>
+      <circle cx="472" cy="300" r="2.2" opacity="0.65"/>
+      <circle cx="428" cy="356" r="1.7" opacity="0.5"/>
+      <circle cx="92" cy="428" r="1.8" opacity="0.5"/>
+      <circle cx="452" cy="428" r="2" opacity="0.55"/>
+      <circle cx="330" cy="300" r="1.5" opacity="0.4"/>
+      <circle cx="160" cy="356" r="1.8" opacity="0.5"/>
+      <circle cx="388" cy="240" r="1.5" opacity="0.45"/>
+      <circle cx="250" cy="120" r="1.4" opacity="0.4"/>
+      <circle cx="60" cy="150" r="1.5" opacity="0.45"/>
+    </g>
+
+    <!-- Hauptstern (SPICA) mit Beugungsspikes -->
+    <g>
+      <circle cx="232" cy="205" r="95" fill="url(#sternGlow)"/>
+      <!-- diagonale, kuerzere Spikes -->
+      <g fill="#cfe8ff" opacity="0.55">
+        <polygon points="232,205 288,149 293,154"/>
+        <polygon points="232,205 176,149 171,154"/>
+        <polygon points="232,205 288,261 293,256"/>
+        <polygon points="232,205 176,261 171,256"/>
+      </g>
+      <!-- Hauptspikes -->
+      <g fill="#e8f4ff">
+        <polygon points="232,80 239,205 225,205"/>
+        <polygon points="232,330 239,205 225,205"/>
+        <polygon points="107,205 232,199 232,211"/>
+        <polygon points="357,205 232,199 232,211"/>
+      </g>
+      <!-- weicher Kern-Schein -->
+      <circle cx="232" cy="205" r="30" fill="#dff2ff" opacity="0.55" filter="url(#weich)"/>
+      <circle cx="232" cy="205" r="23" fill="#ffffff"/>
+      <circle cx="232" cy="205" r="23" fill="none" stroke="#bfe9ff" stroke-width="2" opacity="0.8"/>
+      <circle cx="232" cy="205" r="10" fill="#ffffff"/>
+    </g>
+
+    <!-- Anomalie: Fadenkreuz um unbekanntes Objekt -->
+    <g>
+      <circle cx="356" cy="126" r="30" fill="url(#anomalieGlow)"/>
+      <circle cx="356" cy="126" r="36" fill="none" stroke="#ffb454" stroke-width="5"
+              stroke-dasharray="40 16.5" transform="rotate(-45 356 126)"/>
+      <g stroke="#ffb454" stroke-width="5" stroke-linecap="round">
+        <path d="M356 70 L356 82"/>
+        <path d="M356 170 L356 182"/>
+        <path d="M300 126 L312 126"/>
+        <path d="M400 126 L412 126"/>
+      </g>
+      <circle cx="356" cy="126" r="8" fill="#ffb454"/>
+      <circle cx="356" cy="126" r="3" fill="#fff3e0"/>
+    </g>
+
+    <!-- Wortmarke -->
+    <text x="262" y="398" text-anchor="middle"
+          font-family="Segoe UI, Arial, Helvetica, sans-serif"
+          font-size="68" font-weight="700" letter-spacing="12"
+          fill="url(#wortmarke)">SPICA</text>
+    <text x="256" y="436" text-anchor="middle"
+          font-family="Segoe UI, Arial, Helvetica, sans-serif"
+          font-size="15" letter-spacing="0.5"
+          fill="#a9bde8">Survey Pipeline for Identifying Celestial Anomalies</text>
+    <text x="256" y="472" text-anchor="middle"
+          font-family="Segoe UI, Arial, Helvetica, sans-serif"
+          font-size="17" letter-spacing="1"
+          fill="#8ea3d0">CHFDev &#8211; Christian Franke</text>
+  </g>
+</svg>

@@ -1,0 +1,265 @@
+# SPICA — Survey Pipeline for Identifying Celestial Anomalies
+
+**Ersteller: CHFDev – Christian Franke**
+**Repository: https://github.com/Chris140280/SPICA**
+
+Autonomer Himmels-Crawler, der Pan-STARRS (PS1) systematisch in HEALPix-Kacheln
+durchsucht und gefundene Objekte mit den Referenzkatalogen **SIMBAD**, **Gaia DR3**
+und **NED** abgleicht. Alles, was in keinem erreichbaren Referenzkatalog steht,
+wird als Kandidat in einer lokalen SQLite-Datenbank gespeichert – inklusive
+Vorschaubildern (Cutouts) für die visuelle Prüfung.
+
+**Version 0.2.0** – die Kandidatenflut wird gezielt eingedämmt:
+
+- **Katalog-Vollständigkeitsgrenzen:** Das Fehlen in Gaia/SIMBAD/NED zählt nur
+  als „Kataloglücke“, wenn das Objekt *heller* als die Grenze des Katalogs ist.
+- **Bonus-Kataloge (AllWISE, 2MASS, SDSS):** Ein Treffer verwirft den Kandidaten
+  sofort (bekannter Infrarot-/Röntgen-Gegenpart).
+- **Fehlerbewusster Morphologie-Filter:** Die PSF−Kron-Schwelle wird anhand der
+  Magnitudenfehler und der Helligkeit dynamisch angehoben.
+- **Farb-Cuts:** Objekte außerhalb des stellaren Lokkus in g−r/r−i werden
+  markiert (QSO-/Exoten-Kandidaten).
+- **Gaia-Klassifikationskonflikt:** Gaia sagt „Stern“, PS1-Morphologie sagt
+  „ausgedehnt“ → interessant widersprüchlicher Kandidat.
+- **Zeitdomäne:** Variabilitätsanalyse über die PS1-Einzelepochen
+  (Detection-Tabelle) auf Abruf pro Kandidat.
+- **Paralleler Scan** mit globalen Rate-Limiting über alle Worker hinweg.
+
+## Architektur
+
+```
+HEALPix-Raster (nside=64 → 49.152 Kacheln)
+        │
+        ▼
+  pro Kachel:
+  1. Pan-STARRS-Abfrage (MAST, MeanObject-Tabelle, nur benötigte Spalten,
+     nDetections-Filter bereits serverseitig)
+  2. Qualitätsfilter (gültige Position/Helligkeit)
+  3. Helligkeitsfilter (Standard: beste PSF-Mag ≤ 22.5)
+  4. Referenzabfrage: SIMBAD (Mirror-Failover), Gaia DR3, NED (TAP)
+     plus Bonus-Kataloge: AllWISE, 2MASS (IRSA), SDSS
+  5. Positionsabgleich (Match-Radius 3"): Objekte in KEINEM Katalog = Kandidat;
+     Kataloglücken zählen nur oberhalb der Vollständigkeitsgrenze
+  6. Bonus-Treffer (AllWISE/2MASS/SDSS) → Kandidat wird verworfen
+  7. Morphologie-Flag: PSFMag − KronMag > dynamische Schwelle → ausgedehnt
+  8. Farb-Flag: g−r / r−i außerhalb des stellaren Fensters → auffällig
+  9. Gaia-Konflikt-Flag: Gaia="Stern" vs. PS1="ausgedehnt"
+ 10. Kandidaten als DB-Eintrag speichern (Text ist das Primärmedium;
+     Vorschaubilder gibt es auf Abruf via `cutouts` für eine Shortlist)
+        │
+        ▼
+  SQLite (data/spica.db, WAL-Modus): Kachel-Status + Kandidaten mit Prüf-Flags,
+  Gründen, Sichtungszähler und menschlichem Review-Status
+```
+
+**Parallelisierung:** `scan` arbeitet standardmäßig mit mehreren Worker-Threads
+(`worker_anzahl` in der Config, CLI: `--worker N`). Ein globaler, thread-sicherer
+Rate-Limiter erzwingt über alle Worker hinweg einen Mindestabstand zwischen je
+zwei Netz-Anfragen – die Archive werden trotz Parallelisierung geschont.
+
+**Resume-Fähigkeit:** Jede bearbeitete Kachel wird in der Datenbank vermerkt.
+Nach einem Absturz macht `scan` genau dort weiter. Kacheln mit Status `FEHLER`
+oder `REFERENZ_FEHLT` werden beim nächsten Lauf automatisch wiederholt.
+
+**Resilienz:** Netzwerkaufrufe werden mit exponentiellem Backoff wiederholt
+(tenacity). Ist ein Referenzkatalog nicht erreichbar, werden Kandidaten trotzdem
+gespeichert – aber mit `*_geprueft = 0` markiert. Der Modus `verify` holt diese
+Prüfungen nach, sobald der Katalog wieder verfügbar ist.
+
+## Installation
+
+```bash
+py -m pip install -r requirements.txt
+```
+
+(Getestet mit Python 3.14, astropy 8, astroquery 0.4.12, astropy-healpix 2,
+tenacity 9, pyvo 1.10, scipy 1.18, customtkinter 6, pillow 13, matplotlib 3.11.
+pytest 9 für die Testsuite.)
+
+## Verwendung
+
+### GUI (grafische Oberfläche)
+
+```bash
+py spica_gui.py          # oder: py run_spica.py gui
+```
+
+Die GUI (customtkinter, Dark Mode) bietet vier Bereiche:
+
+- **Dashboard** – Datenbank-Statistik, Report-Erzeugung, SIMBAD-Nachprüfung
+- **Scan** – Crawler mit Start-Kachel/Anzahl/nside/**Worker-Zahl** starten und
+  stoppen, Live-Log (zusätzlich rotierende Logdatei `data/spica.log`)
+- **Kandidaten** – filterbare Liste (nur ausgedehnte, nur variable, max. Mag,
+  Review-Status, Limit) mit Detailansicht, **Review-Workflow** (Status
+  offen/interessant/verworfen, Notizfeld), **Variabilitäts-Prüfung** auf
+  Knopfdruck und Cutout-Download
+- **Info** – Über SPICA, Version, Ersteller
+
+### Kommandozeile
+
+```bash
+# Statistik der lokalen Datenbank
+py run_spica.py status
+
+# 10 Kacheln ab ID 1000 scannen (Standard: nside=64, DB: data/spica.db)
+py run_spica.py scan --start 1000 --anzahl 10
+
+# Mit 8 parallelen Workern scannen
+py run_spica.py scan --start 1000 --anzahl 10 --worker 8
+
+# Alle Kacheln ab ID 0 (Vollbetrieb – dauert entsprechend lange)
+py run_spica.py scan --start 0
+
+# Offene Katalog-Abgleiche nachholen (sobald z. B. SIMBAD wieder erreichbar ist)
+py run_spica.py verify --katalog simbad --limit 500
+# auch moeglich: gaia, ned, allwise, twomass, sdss
+
+# Vorschaubilder nur auf Abruf: fuer die 20 hellsten Kandidaten overall
+py run_spica.py cutouts --limit 20
+
+# Variabilitaet eines Kandidaten pruefen (PS1-Einzelepochen)
+py run_spica.py var --id 42
+
+# HTML- und CSV-Report der Kandidaten erzeugen
+py run_spica.py report
+```
+
+Optionen: `--nside`, `--datenbank <pfad>`, `--verbose`.
+
+## Tests
+
+Die Kernlogik (Abgleich, Filter, Variabilität, Datenbank, Raster, Rate-Limiter)
+ist mit pytest abgedeckt – ohne Netz-Zugriff, in wenigen Sekunden:
+
+```bash
+py -m pytest tests/ -v
+```
+
+## Icon
+
+Das Icon liegt als **Vektor-Master** in `assets/spica_icon.svg` vor (unendlich
+skalierbar) sowie als PNG-Exporte in `assets/spica_icon_{2048,1024,512,256,128,64,32}.png`.
+Design: Nachthimmel mit HEALPix-Kachelgitter, Hauptstern mit Beugungsspikes und
+Fadenkreuz um eine Anomalie. **Ersteller: CHFDev – Christian Franke** (auch in den
+SVG-Metadaten hinterlegt). Die PNGs werden bei Designänderungen neu erzeugt mit:
+
+```bash
+py assets/make_icon_png.py
+```
+
+## Lizenz
+
+SPICA ist freie Software unter der **GNU General Public License v3** (oder einer
+späteren Version) – siehe [`LICENSE`](LICENSE).
+
+Copyright (C) 2026 **CHFDev – Christian Franke**.
+
+Die verwendeten Drittbibliotheken und Datenquellen sind in
+[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) dokumentiert.
+
+## EXE bauen (Windows)
+
+Der Build erfolgt als **Onedir** über die Spec-Datei `SPICA.spec` (erzeugt
+`dist\SPICA\` mit `SPICA.exe` für die GUI und `SPICA-CLI.exe` für die
+Kommandozeile, inkl. Versionsinfo aus `version_info.txt`):
+
+```bash
+py -m pip install pyinstaller
+py -m PyInstaller --noconfirm --clean SPICA.spec
+```
+
+Die `--collect-data`-Einträge in der Spec sind wichtig: astroquery liest beim
+Import seine `CITATION`-Datei, pyvo beim Import `samp/data/astropy_icon.png` –
+ohne diese Einträge stürzt die EXE beim Start ab. **Hinweis:** Ist `pytest`
+installiert, benötigt der Build zusätzlich `matplotlib` (sonst scheitert der
+astropy-Hook an `pytest.importorskip`).
+
+**Windows-Installer** (Inno Setup 6 erforderlich):
+
+```bash
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+```
+
+Ergebnis: `installer\SPICA-Setup-0.2.0.exe` – installiert das komplette
+Onedir-Paket, legt Startmenü-/Desktop-Verknüpfungen an und zeigt die GPL-Lizenz
+vor der Installation an. Die Datenbank `data\spica.db` wird beim ersten Start
+neben der EXE angelegt.
+
+## Konfiguration
+
+Zentrale Einstellungen in `spica/config.py` (u. a.):
+
+| Einstellung | Default | Bedeutung |
+|---|---|---|
+| `nside` | 64 | HEALPix-Auflösung (12·nside² Kacheln) |
+| `min_detections` | 2 | Qualitätsfilter Pan-STARRS (serverseitig) |
+| `kandidaten_max_mag_r` | 22.5 | Helligkeitsgrenze für Kandidaten (`None` = unbegrenzt) |
+| `match_radius_arcsec` | 3.0 | Match-Radius gegen Referenzkataloge |
+| `katalog_limits` | gaia 21 / simbad 20 / ned 20 | Vollständigkeitsgrenzen: fehlende Treffer darunter zählen nicht als Lücke |
+| `nutze_allwise` / `nutze_twomass` / `nutze_sdss` | True | Bonus-Kataloge: Treffer verwirft Kandidaten sofort |
+| `extended_schwelle` | 0.05 | Basis-Schwelle PSF−Kron für „ausgedehnt“ (fehlerbewusst angehoben) |
+| `farbe_aktiv` + `farbe_gr_*` / `farbe_ri_*` | True, −0.5…2.5 / −0.5…2.0 | Stellares Farbfenster (g−r, r−i) |
+| `konflikt_aktiv` | True | Gaia-„Stern“ vs. PS1-„ausgedehnt“ als Konflikt-Flag |
+| `variabilitaet_schwelle_mag` / `variabilitaet_min_epochen` | 0.3 / 5 | Variabilitäts-Kriterien (PS1-Epochen) |
+| `worker_anzahl` | 4 | Parallele Kachel-Worker (1 = seriell) |
+| `anfragen_intervall_sekunden` | 1.0 | Globaler Mindestabstand zwischen Netz-Anfragen |
+| `max_cutouts_pro_lauf` | 0 | Cutouts pro Kachel während des Scans (0 = aus; Bilder auf Abruf via `cutouts`) |
+| `pause_sekunden` | 3.0 | Pause zwischen Kacheln (Server schonen) |
+| `simbad_server` | CDS, Harvard, IDIA | Mirror-Reihenfolge für SIMBAD |
+
+## Projektstruktur
+
+```
+run_spica.py            Einstiegspunkt (CLI: scan / verify / cutouts / var / report / status / gui)
+spica_gui.py            GUI-Einstiegspunkt
+SPICA.spec              PyInstaller-Onedir-Build (GUI + CLI, Versionsinfo)
+version_info.txt        Versionsressource fuer die EXE
+installer.iss           Inno-Setup-Skript (Windows-Installer)
+conftest.py             pytest-Konfiguration (Projekt-Root)
+tests/                  pytest-Testsuite (41 Tests, ohne Netz-Zugriff)
+spica/
+  config.py             Zentrale Konfiguration
+  db.py                 SQLite-Schicht (WAL, Migration, Review, Statistik)
+  grid.py               HEALPix-Raster
+  crawler.py            Hauptschleife, Parallel-Scan, Verify, Variabilitaet
+  crossmatch.py         Positionsabgleich mit Kataloglimits
+  filters.py            Morphologie- und Farbfilter
+  variability.py        Variabilitaetsanalyse (PS1-Detektionen)
+  ratelimit.py          Globaler, thread-sicherer Rate-Limiter
+  tapmatch.py           TAP-Upload-Abgleich (fuer SIMBAD vorbereitet)
+  cutouts.py            PS1-Cutout-Download
+  report.py             HTML/CSV-Reports
+  gui.py                Grafische Oberflaeche (customtkinter)
+  catalogs/
+    panstarrs.py        PS1 via MAST (Mean + Detection-Tabellen)
+    simbad.py           SIMBAD mit Mirror-Failover
+    gaia.py             Gaia DR3 (ESA TAP) inkl. Klassifikation
+    ned.py              NED via TAP (ADQL)
+    irsa.py             AllWISE / 2MASS via IRSA
+    sdss.py             SDSS via astroquery
+    common.py           Spalten-Konvertierungshelfer
+assets/
+  spica_icon.svg        Vektor-Icon (Master)
+  spica_icon_*.png      PNG-Exporte (2048 bis 32 px)
+  make_icon_png.py      PNG-Renderer (Pillow)
+data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
+```
+
+## Wichtige Hinweise
+
+- **SIMBAD-Ausfall (Dezember 2026):** Der CDS-Hauptserver ist wegen eines
+  Sicherheitsvorfalls offline, die Mirrors sind überlastet. SPICA erkennt das
+  automatisch, arbeitet mit Gaia+NED weiter und markiert die SIMBAD-Prüfung
+  als offen (`verify --katalog simbad` holt sie später nach).
+- **Kandidaten ≠ Entdeckungen:** SIMBAD/NED/Gaia sind bei schwachen Objekten
+  unvollständig. Die meisten Kandidaten werden schwache, bislang nicht
+  katalogisierte Sterne/Galaxien sein. Die Cutouts dienen der visuellen
+  Vorauswahl; echte Neuentdeckungen erfordern Folgebeobachtungen.
+- **Pan-STARRS-Fussabdruck:** nur Deklination > −30°; südlichere Kacheln
+  werden als `AUSSERHALB` markiert.
+- **Höflichkeit:** Pausen und Retry-Backoff sind eingebaut. Die PS1-Bildserver
+  bitte nicht mit parallelen Downloads fluten (max. 10 gleichzeitige Threads
+  laut STScI – SPICA lädt seriell mit Pause zwischen den Bildern).
+- **Gaia ROW_LIMIT:** Bei sehr sternreichen Feldern (Milchstraßenebene) kann
+  das Ergebnislimit erreicht werden; solche Kacheln werden als `FEHLER`
+  markiert statt ungeprüfte Kandidaten zu speichern.

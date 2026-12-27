@@ -1,0 +1,477 @@
+"""Der autonome Crawler: Hauptschleife ueber die HEALPix-Kacheln.
+
+Pro Kachel:
+1. Pan-STARRS abfragen (nDetections-Filter laeuft serverseitig)
+2. Qualitaets- und Helligkeitsfilter clientseitig
+3. Referenzkataloge abfragen (SIMBAD, Gaia DR3, NED mit Vollstaendigkeits-
+   grenzen; AllWISE, 2MASS, SDSS als Bonus-Kataloge) - soweit verfuegbar
+4. Abgleich mit Gruenden: Katalogluecken nur bei helleren Objekten,
+   Bonus-Treffer verwerfen hart, Farb-Auffaelligkeiten und Gaia-
+   Klassifikationskonflikte promovieren zu Kandidaten
+5. Kandidaten speichern (mit Sichtungszaehlung fuer Wiederholungs-Scans)
+6. Optional Cutouts der hellsten Kandidaten
+
+Parallelitaet: scan_parallel() verteilt Kacheln auf Worker-Threads, jeder
+mit eigener DB-Verbindung (WAL-Modus) und gemeinsamem RateLimiter.
+
+Wichtig: Werden Kandidaten gespeichert, waehrend ein Referenzkatalog
+nicht erreichbar war, ist das Flag fuer diesen Katalog 0. Der Modus
+"verify" prueft solche Kandidaten nach, sobald der Katalog wieder da ist.
+"""
+
+#
+# SPICA - Survey Pipeline for Identifying Celestial Anomalies
+# Copyright (C) 2026 CHFDev - Christian Franke
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import numpy as np
+import astropy.units as u
+from astropy.coordinates import SkyCoord
+
+from .config import SpicaConfig
+from .db import Datenbank
+from .grid import HimmelsRaster
+from .ratelimit import RateLimiter
+from .catalogs.panstarrs import PanstarrsKatalog
+from .catalogs.simbad import SimbadKatalog
+from .catalogs.gaia import GaiaKatalog
+from .catalogs.ned import NedKatalog
+from .catalogs.irsa import AllWiseKatalog, TwoMassKatalog
+from .catalogs.sdss import SdssKatalog
+from .catalogs.common import spalte_als_floats
+from .crossmatch import analysiere_abgleich
+from .filters import erweiterungs_maske, farb_indizes, farb_auffaellig
+from .cutouts import CutoutDownloader
+from .variability import analysiere_objekt
+from .tapmatch import TapAbgleich
+
+log = logging.getLogger("spica")
+
+# Kachel-Statuswerte
+STATUS_FERTIG = "FERTIG"
+STATUS_AUSSERHALB = "AUSSERHALB"  # ausserhalb PS1-Fussabdruck
+STATUS_FEHLER = "FEHLER"          # technischer Fehler, wird wiederholt
+STATUS_REFERENZ_FEHLT = "REFERENZ_FEHLT"  # kein Limit-Katalog erreichbar
+
+
+class Crawler:
+    def __init__(self, config: SpicaConfig, rate_limiter: RateLimiter | None = None):
+        self.config = config
+        self.db = Datenbank(config.datenbank_pfad)
+        self.raster = HimmelsRaster(config.nside, config.suchradius_faktor)
+        self.rate_limiter = rate_limiter or RateLimiter(config.anfragen_intervall_sekunden)
+        self.panstarrs = PanstarrsKatalog(config)
+        self.simbad = SimbadKatalog(config)
+        self.gaia = GaiaKatalog(config)
+        self.ned = NedKatalog(config)
+        self.allwise = AllWiseKatalog(config)
+        self.twomass = TwoMassKatalog(config)
+        self.sdss = SdssKatalog(config)
+        self.cutouts = CutoutDownloader(config)
+
+    def _anfrage(self, fn, *args, **kwargs):
+        """Netz-Anfrage mit globalem Rate-Limit."""
+        self.rate_limiter.warte()
+        return fn(*args, **kwargs)
+
+    # --- Eine Kachel bearbeiten ------------------------------------------
+
+    def bearbeite_kachel(self, pixel_id: int) -> str:
+        cfg = self.config
+        coord = self.raster.kachel_zentrum(pixel_id)
+        radius = self.raster.suchradius
+
+        if not self.raster.im_panstarrs_fussabdruck(coord, cfg.dec_min_panstarrs):
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_AUSSERHALB,
+                                    f"dec={coord.dec.deg:.2f} < {cfg.dec_min_panstarrs}")
+            return STATUS_AUSSERHALB
+
+        log.info("Kachel %d (RA %.2f, DEC %.2f)", pixel_id, coord.ra.deg, coord.dec.deg)
+
+        # 1. Pan-STARRS (serverseitiger nDetections-Filter)
+        ps_roh = self._anfrage(self.panstarrs.abfrage, coord, radius)
+        if ps_roh is None or len(ps_roh) == 0:
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG, "keine PS1-Objekte")
+            return STATUS_FERTIG
+
+        ps = self.panstarrs.qualitaetsfilter(ps_roh, cfg.min_detections)
+        if ps is None or len(ps) == 0:
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG,
+                                    f"{len(ps_roh)} Objekte, keine nach Qualitaetsfilter")
+            return STATUS_FERTIG
+
+        ps = self.panstarrs.helligkeitsfilter(ps, cfg.kandidaten_max_mag_r)
+        if ps is None or len(ps) == 0:
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG,
+                                    "keine Objekte nach Helligkeitsfilter")
+            return STATUS_FERTIG
+
+        # 2. Referenzkataloge (Limit-Kataloge + Bonus-Kataloge)
+        simbad_tab, simbad_ok = self._anfrage(self.simbad.abfrage, coord, radius)
+        gaia_tab, gaia_ok, gaia_abgeschnitten = self._anfrage(self.gaia.abfrage, coord, radius)
+        ned_tab, ned_ok = self._anfrage(self.ned.abfrage, coord, radius * cfg.nied_radius_faktor)
+
+        allwise_tab = twomass_tab = sdss_tab = None
+        allwise_ok = twomass_ok = sdss_ok = False
+        if cfg.nutze_allwise:
+            allwise_tab, allwise_ok = self._anfrage(self.allwise.abfrage, coord, radius)
+        if cfg.nutze_twomass:
+            twomass_tab, twomass_ok = self._anfrage(self.twomass.abfrage, coord, radius)
+        if cfg.nutze_sdss:
+            sdss_tab, sdss_ok = self._anfrage(self.sdss.abfrage, coord, radius)
+
+        if gaia_abgeschnitten:
+            log.warning("Kachel %d: Gaia-Ergebnis am ROW_LIMIT (%d) - Kachel uebersprungen.",
+                        pixel_id, cfg.gaia_row_limit)
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FEHLER, "Gaia ROW_LIMIT erreicht")
+            return STATUS_FEHLER
+
+        limit_kataloge_ok = sum([simbad_ok, gaia_ok, ned_ok])
+        if limit_kataloge_ok == 0:
+            log.warning("Kachel %d: kein Limit-Katalog erreichbar - Kachel bleibt offen.", pixel_id)
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_REFERENZ_FEHLT,
+                                    "SIMBAD/Gaia/NED alle nicht erreichbar")
+            return STATUS_REFERENZ_FEHLT
+
+        # 3. Abgleich mit Gruenden
+        quellen = self.panstarrs.skycoord(ps)
+        best_mag = self.panstarrs.beste_psf_mag(ps)
+
+        referenzen_mit_limit = {}
+        if simbad_ok and simbad_tab is not None:
+            referenzen_mit_limit["simbad"] = (
+                self.simbad.skycoord(simbad_tab), cfg.katalog_limits.get("simbad", 20.0))
+        if gaia_ok and gaia_tab is not None:
+            referenzen_mit_limit["gaia"] = (
+                self.gaia.skycoord(gaia_tab), cfg.katalog_limits.get("gaia", 21.0))
+        if ned_ok and ned_tab is not None:
+            referenzen_mit_limit["ned"] = (
+                self.ned.skycoord(ned_tab), cfg.katalog_limits.get("ned", 20.0))
+
+        bonus_referenzen = {}
+        if allwise_ok and allwise_tab is not None:
+            bonus_referenzen["allwise"] = self.allwise.skycoord(allwise_tab)
+        if twomass_ok and twomass_tab is not None:
+            bonus_referenzen["twomass"] = self.twomass.skycoord(twomass_tab)
+        if sdss_ok and sdss_tab is not None:
+            bonus_referenzen["sdss"] = self.sdss.skycoord(sdss_tab)
+
+        abgleich = analysiere_abgleich(
+            quellen, best_mag, referenzen_mit_limit, bonus_referenzen,
+            cfg.match_radius_arcsec)
+
+        bekannt = abgleich["eng_match"] | abgleich["bonus_verworfen"]
+        maske = abgleich["luecke_maske"] & ~bekannt
+        gruende = list(abgleich["gruende"])
+
+        # 4. Farb-Auffaelligkeiten promovieren (nur unbekannte Objekte)
+        g_r, r_i = farb_indizes(ps)
+        farb_mask = farb_auffaellig(g_r, r_i, cfg) & ~bekannt & ~maske
+        if farb_mask.any():
+            maske |= farb_mask
+            for i in np.where(farb_mask)[0]:
+                gruende[i] = (gruende[i] + "," if gruende[i] else "") + "farbe_auffaellig"
+
+        # 5. Morphologie auf ALLEN gefilterten Objekten (fuer Konflikt-Check)
+        erweitert_alle = erweiterungs_maske(ps, cfg)
+
+        # 6. Gaia-Klassifikationskonflikt: Gaia sagt Stern, PS1 sagt ausgedehnt
+        if (cfg.konflikt_aktiv and gaia_ok and gaia_tab is not None
+                and len(gaia_tab) > 0):
+            gaia_coords = self.gaia.skycoord(gaia_tab)
+            idx, abstand, _ = quellen.match_to_catalog_sky(gaia_coords)
+            nah = abstand.to_value(u.arcsec) <= cfg.konflikt_suchradius_arcsec
+            stern_wahr = self.gaia.klassifikation(gaia_tab, "stern")[idx]
+            konflikt = (nah & np.isfinite(stern_wahr)
+                        & (stern_wahr >= cfg.konflikt_stern_wahrscheinlichkeit)
+                        & erweitert_alle & ~bekannt & ~maske)
+            if konflikt.any():
+                maske |= konflikt
+                for i in np.where(konflikt)[0]:
+                    gruende[i] = (gruende[i] + "," if gruende[i] else "") + "konflikt:gaia_stern"
+
+        # 7. Kandidaten speichern (mit Sichtungszaehlung)
+        kandidaten = ps[maske]
+        erweitert = erweitert_alle[maske]
+        mag_g = self.panstarrs.mag(kandidaten, "g")
+        mag_r = self.panstarrs.mag(kandidaten, "r")
+        mag_i = self.panstarrs.mag(kandidaten, "i")
+        ra_arr = spalte_als_floats(kandidaten["raMean"])
+        dec_arr = spalte_als_floats(kandidaten["decMean"])
+        obj_ids = [str(o) for o in kandidaten["objID"]]
+        g_r_k = g_r[maske]
+        r_i_k = r_i[maske]
+        gruende_k = [gruende[i] for i in np.where(maske)[0]]
+
+        eintraege = [
+            (obj_ids[i], float(ra_arr[i]), float(dec_arr[i]),
+             _or_none(mag_g[i]), _or_none(mag_r[i]), _or_none(mag_i[i]),
+             int(bool(erweitert[i])), pixel_id,
+             int(simbad_ok), int(gaia_ok), int(ned_ok),
+             int(allwise_ok), int(twomass_ok), int(sdss_ok),
+             gruende_k[i], _or_none(g_r_k[i]), _or_none(r_i_k[i]))
+            for i in range(len(kandidaten))
+        ]
+        neu, bestehend = self.db.kandidat_einfuegen_batch(eintraege)
+
+        log.info("Kachel %d: %d PS1-Objekte, %d nach Filtern, %d Kandidaten "
+                 "(%d neu, %d bereits bekannt), Referenzen: SIMBAD=%s Gaia=%s NED=%s "
+                 "AllWISE=%s 2MASS=%s SDSS=%s",
+                 pixel_id, len(ps_roh), len(ps), len(kandidaten), neu, bestehend,
+                 simbad_ok, gaia_ok, ned_ok, allwise_ok, twomass_ok, sdss_ok)
+
+        # 8. Optional Cutouts
+        self._lade_cutouts(pixel_id)
+
+        self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG,
+                                f"{len(kandidaten)} Kandidaten, {neu} neu",
+                                simbad_geprueft=simbad_ok)
+        return STATUS_FERTIG
+
+    def _lade_cutouts(self, pixel_id: int):
+        """Cutouts fuer die hellsten Kandidaten der Kachel (nur wenn aktiv)."""
+        cfg = self.config
+        if cfg.max_cutouts_pro_lauf <= 0:
+            return
+
+        offen = self.db.kandidaten_ohne_cutout(pixel_id, limit=cfg.max_cutouts_pro_lauf)
+        for row in offen:
+            ziel = self.cutouts.ziel_pfad_fuer(pixel_id, row["obj_id"])
+            if self._anfrage(self.cutouts.lade_farb_cutout, row["ra"], row["dec"], ziel):
+                self.db.setze_cutout_pfad(row["id"], str(ziel))
+                log.info("Cutout gespeichert: %s", ziel)
+
+    # --- Hauptschleifen ----------------------------------------------------
+
+    def _kachel_erledigt(self, pixel_id: int) -> bool:
+        vorhanden = self.db.kachel_status(pixel_id, self.config.nside)
+        return (vorhanden is not None
+                and vorhanden["status"] in (STATUS_FERTIG, STATUS_AUSSERHALB))
+
+    def scan(self, start: int = 0, anzahl: int | None = None, stop_event=None):
+        """Serieller Scan (worker_anzahl=1)."""
+        cfg = self.config
+        for pixel_id in self.raster.kachel_ids(start, anzahl):
+            if stop_event is not None and stop_event.is_set():
+                log.info("Stop angefordert - Crawler haelt an.")
+                break
+            if self._kachel_erledigt(pixel_id):
+                log.info("Kachel %d bereits erledigt - uebersprungen.", pixel_id)
+                continue
+            try:
+                self.bearbeite_kachel(pixel_id)
+            except Exception as e:
+                log.exception("Fehler bei Kachel %d: %s", pixel_id, e)
+                self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FEHLER, str(e)[:500])
+            time.sleep(cfg.pause_sekunden)
+
+    def scan_parallel(self, start: int = 0, anzahl: int | None = None,
+                      stop_event=None, worker_anzahl: int | None = None):
+        """Paralleler Scan ueber Worker-Threads mit gemeinsamem Rate-Limit."""
+        cfg = self.config
+        worker = max(1, worker_anzahl or cfg.worker_anzahl)
+        if worker == 1:
+            return self.scan(start, anzahl, stop_event)
+
+        kacheln = [pid for pid in self.raster.kachel_ids(start, anzahl)
+                   if not self._kachel_erledigt(pid)]
+        log.info("Paralleler Scan: %d Kacheln auf %d Worker verteilt.",
+                 len(kacheln), worker)
+
+        limiter = RateLimiter(cfg.anfragen_intervall_sekunden)
+        local = threading.local()
+        crawler_liste = []
+        crawler_lock = threading.Lock()
+
+        def hole_crawler() -> Crawler:
+            if not hasattr(local, "crawler"):
+                c = Crawler(cfg, rate_limiter=limiter)
+                local.crawler = c
+                with crawler_lock:
+                    crawler_liste.append(c)
+            return local.crawler
+
+        def arbeite(pid: int):
+            if stop_event is not None and stop_event.is_set():
+                return pid, "STOP"
+            c = hole_crawler()
+            try:
+                status = c.bearbeite_kachel(pid)
+            except Exception as e:
+                log.exception("Fehler bei Kachel %d: %s", pid, e)
+                c.db.markiere_kachel(pid, cfg.nside, STATUS_FEHLER, str(e)[:500])
+                status = STATUS_FEHLER
+            time.sleep(cfg.pause_sekunden)
+            return pid, status
+
+        with ThreadPoolExecutor(max_workers=worker) as pool:
+            futures = [pool.submit(arbeite, pid) for pid in kacheln]
+            for fut in as_completed(futures):
+                if stop_event is not None and stop_event.is_set():
+                    for f in futures:
+                        f.cancel()
+                    break
+                try:
+                    fut.result()
+                except Exception as e:
+                    log.error("Worker-Fehler: %s", e)
+
+        for c in crawler_liste:
+            try:
+                c.db.close()
+            except Exception:
+                pass
+
+    # --- Nachpruefung offener Kandidaten ------------------------------------
+
+    def verify(self, katalog: str = "simbad", limit: int = 500, stop_event=None):
+        """Prueft Kandidaten nach, deren Abgleich mit `katalog` noch offen ist.
+
+        Fuer SIMBAD wird zuerst der schnelle TAP-Upload-Abgleich versucht
+        (sobald ein Server erreichbar ist); bei Misserfolg Einzelabfrage.
+        """
+        cfg = self.config
+        offen = self.db.offene_kandidaten(katalog, limit=limit)
+        if not offen:
+            log.info("Keine offenen Kandidaten fuer %s.", katalog)
+            return
+
+        log.info("%d Kandidaten mit offenem %s-Abgleich werden nachgeprueft.",
+                 len(offen), katalog)
+
+        if katalog == "simbad" and self._verify_simbad_tap(offen):
+            return
+
+        client = {"simbad": self.simbad, "gaia": self.gaia, "ned": self.ned,
+                  "allwise": self.allwise, "twomass": self.twomass,
+                  "sdss": self.sdss}[katalog]
+        geprueft = 0
+        for row in offen:
+            if stop_event is not None and stop_event.is_set():
+                log.info("Stop angefordert - Nachpruefung abgebrochen.")
+                break
+            coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg, frame="icrs")
+            suchradius = 1.0 * u.arcmin
+            try:
+                if katalog == "gaia":
+                    tab, ok, _ = self._anfrage(client.abfrage, coord, suchradius)
+                else:
+                    tab, ok = self._anfrage(client.abfrage, coord, suchradius)
+            except Exception as e:
+                log.warning("Nachpruefung Fehler bei Kandidat %s: %s", row["obj_id"], e)
+                break
+
+            if not ok:
+                log.info("%s nicht erreichbar - Nachpruefung abgebrochen.", katalog)
+                break
+
+            if tab is not None and len(tab) > 0:
+                ref = client.skycoord(tab)
+                _, abstand, _ = coord.match_to_catalog_sky(ref)
+                if abstand.to_value(u.arcsec) <= cfg.match_radius_arcsec:
+                    self.db.kandidat_verwerfen(row["id"], f"Treffer in {katalog.upper()}")
+                    log.info("Kandidat %s verworfen (Treffer in %s).",
+                             row["obj_id"], katalog.upper())
+                    geprueft += 1
+                    continue
+
+            self.db.kandidat_pruefung_aktualisieren(
+                row["id"], **{f"{katalog}_geprueft": True})
+            time.sleep(cfg.pause_sekunden)
+
+        log.info("Nachpruefung fertig: %d verworfen.", geprueft)
+
+    def _verify_simbad_tap(self, offen) -> bool:
+        """Schneller SIMBAD-Abgleich per TAP-Upload. True wenn erfolgreich
+        durchgefuehrt (auch mit 0 Treffern), False bei Fallback."""
+        if not self.simbad.verfuegbar():
+            return False
+        server = self.simbad.aktiver_server
+        tap_url = f"https://{server}/simbad/sim-tap"
+        try:
+            tap = TapAbgleich(self.config, tap_url)
+            ra_werte = [row["ra"] for row in offen]
+            dec_werte = [row["dec"] for row in offen]
+            treffer = self._anfrage(
+                tap.matched_recno, ra_werte, dec_werte,
+                self.config.match_radius_arcsec)
+        except Exception as e:
+            log.info("TAP-Upload-Abgleich nicht verfuegbar (%s) - "
+                     "Fallback auf Einzelabfragen.", str(e)[:120])
+            return False
+
+        verworfen = 0
+        for i, row in enumerate(offen):
+            if i in treffer:
+                self.db.kandidat_verwerfen(row["id"], "Treffer in SIMBAD (TAP)")
+                verworfen += 1
+            else:
+                self.db.kandidat_pruefung_aktualisieren(row["id"], simbad_geprueft=True)
+        log.info("TAP-Abgleich fertig: %d von %d Kandidaten in SIMBAD gefunden, "
+                 "%d verworfen.", len(treffer), len(offen), verworfen)
+        return True
+
+    # --- Variabilitaet ------------------------------------------------------
+
+    def pruefe_variabilitaet(self, kandidat_id: int) -> dict:
+        """Prueft einen Kandidaten auf Variabilitaet (PS1-Einzelepochen)."""
+        row = self.db.kandidat_nach_id(kandidat_id)
+        if row is None:
+            raise ValueError(f"Kandidat {kandidat_id} nicht gefunden")
+        ergebnis = self._anfrage(
+            analysiere_objekt, self.panstarrs, row["obj_id"],
+            row["ra"], row["dec"], self.config)
+        if ergebnis.get("variabel"):
+            self.db.variabel_setzen(kandidat_id, ergebnis["max_std"])
+        return ergebnis
+
+    # --- Cutouts auf Abruf ---------------------------------------------------
+
+    def cutouts_fuer_shortlist(self, limit: int = 20) -> int:
+        """Laedt Cutouts auf Abruf fuer die hellsten `limit` Kandidaten overall."""
+        rows = self.db.top_kandidaten_ohne_cutout(limit)
+        if not rows:
+            log.info("Keine Kandidaten ohne Cutout gefunden.")
+            return 0
+
+        log.info("Lade Cutouts fuer %d Kandidaten (Shortlist)...", len(rows))
+        erfolg = 0
+        for row in rows:
+            ziel = self.cutouts.ziel_pfad_fuer(row["pixel_id"], row["obj_id"])
+            if self._anfrage(self.cutouts.lade_farb_cutout, row["ra"], row["dec"], ziel):
+                self.db.setze_cutout_pfad(row["id"], str(ziel))
+                erfolg += 1
+                log.info("Cutout gespeichert: %s", ziel)
+            else:
+                log.warning("Cutout fehlgeschlagen fuer %s", row["obj_id"])
+        return erfolg
+
+
+def _or_none(wert):
+    """NaN/masked -> None (fuer SQLite NULL)."""
+    if wert is None:
+        return None
+    try:
+        if not np.isfinite(float(wert)):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return float(wert)
