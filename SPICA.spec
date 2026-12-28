@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller-Spec fuer SPICA 0.2.0 (Onedir-Build).
+"""PyInstaller-Spec fuer SPICA 0.3.0 (Onedir-Build).
 
 Erzeugt dist/SPICA/ mit:
   SPICA.exe      - GUI (windowed)
@@ -25,12 +25,11 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    # matplotlib wird von SPICA nicht benutzt (komplette Importkette verifiziert)
-    # und spart ~15 MB. WICHTIG: matplotlib muss in der Build-Umgebung
-    # INSTALLIERT sein - sonst scheitert der astropy-Hook an pytest.importorskip.
-    # scipy MUSS im Bundle bleiben: astropy match_to_catalog_sky nutzt bei
-    # realistischen Kataloggroessen den scipy-KDTree-Pfad (match_coordinates_3d).
-    excludes=['matplotlib'],
+    # matplotlib wird fuer Lichtkurven, Farb-Diagramme und SDSS-Spektren benutzt
+    # und MUSS im Bundle bleiben. scipy MUSS ebenfalls bleiben: astropy
+    # match_to_catalog_sky nutzt bei realistischen Kataloggroessen den
+    # scipy-KDTree-Pfad (match_coordinates_3d).
+    excludes=[],
     noarchive=False,
     optimize=0,
 )

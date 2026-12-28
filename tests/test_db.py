@@ -16,16 +16,18 @@ def db(tmp_path):
 
 def _eintrag(obj_id="100", ra=150.0, dec=2.0, mag_r=17.5, erweitert=0,
              pixel_id=3519, grund="", farb_gr=0.5, farb_ri=0.2):
-    """17-Feld-Tupel wie von kandidat_einfuegen_batch erwartet."""
+    """20-Feld-Tupel wie von kandidat_einfuegen_batch erwartet."""
     return (obj_id, ra, dec, 18.0, mag_r, 17.3, erweitert, pixel_id,
-            0, 0, 0, 0, 0, 0, grund, farb_gr, farb_ri)
+            0, 0, 0, 0, 0, 0, 0, 0, 0, grund, farb_gr, farb_ri)
 
 
 def test_schema_hat_alle_spalten(db):
     spalten = {r["name"] for r in db.conn.execute("PRAGMA table_info(kandidaten)")}
     for name in ("grund", "farb_gr", "farb_ri", "variabel", "var_std",
                  "sichtungen", "mensch_status", "notiz", "cutout_pfad",
-                 "allwise_geprueft", "twomass_geprueft", "sdss_geprueft"):
+                 "allwise_geprueft", "twomass_geprueft", "sdss_geprueft",
+                 "catwise_geprueft", "vlass_geprueft", "erosita_geprueft",
+                 "online_info", "pm_ra", "pm_dec", "tns_geprueft", "tns_name"):
         assert name in spalten, f"Spalte {name} fehlt"
 
 

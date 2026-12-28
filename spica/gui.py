@@ -33,8 +33,9 @@ import logging.handlers
 import queue
 import sqlite3
 import threading
+import webbrowser
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 
 import customtkinter as ctk
@@ -45,6 +46,13 @@ from .config import SpicaConfig
 from .crawler import Crawler
 from .db import Datenbank
 from .report import erstelle_report
+from .onlineinfo import online_info_abfragen, browser_links
+from .tns import tns_pruefen, tns_link
+from .aladin import aladin_oeffnen
+from .update import geprueft_aktuellste_version, update_hinweis_text
+from .backup import (backup_erstellen, backup_wiederherstellen,
+                     verfuegbare_backups, datenbank_datei_ersetzen)
+from .exporter import export_csv, export_html, export_xml
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 ERSTELLER = "CHFDev \u2013 Christian Franke"
@@ -81,6 +89,22 @@ class QueueHandler(logging.Handler):
 
     def emit(self, record):
         self.q.put(("log", self.format(record)))
+
+
+def _textbox_append(box, zeile: str, max_lines: int | None = None):
+    """Haengt eine Zeile an eine read-only Textbox an (mit Auto-Scroll).
+
+    Bei max_lines werden aelteste Zeilen entfernt, damit die Box bei
+    langen Laeufen nicht unbounded waechst.
+    """
+    box.configure(state="normal")
+    box.insert("end", zeile + "\n")
+    if max_lines:
+        zeilen = int(box.index("end-1c").split(".")[0])
+        if zeilen > max_lines:
+            box.delete("1.0", f"{zeilen - max_lines + 500}.0")
+    box.see("end")
+    box.configure(state="disabled")
 
 
 class SpicaApp(ctk.CTk):
@@ -121,6 +145,9 @@ class SpicaApp(ctk.CTk):
 
         self.after(100, self._queue_polling)
         self.protocol("WM_DELETE_WINDOW", self._beenden)
+
+        # Auto-Backup + Update-Check beim Start (in Background-Thread)
+        self.after(500, self._auto_backup_und_update_check)
 
     # ------------------------------------------------------------------ UI
 
@@ -212,9 +239,17 @@ class SpicaApp(ctk.CTk):
             row=0, column=0, padx=(0, 8))
         ctk.CTkButton(aktionen, text="Report erzeugen",
                       command=self._report_erzeugen).grid(row=0, column=1, padx=8)
+        ctk.CTkButton(aktionen, text="Konfiguration",
+                      command=self._config_editor_oeffnen).grid(row=0, column=2, padx=8)
+        ctk.CTkButton(aktionen, text="Update pruefen",
+                      command=self._update_pruefen).grid(row=0, column=3, padx=8)
+        ctk.CTkButton(aktionen, text="Backup erstellen",
+                      command=self._backup_erstellen).grid(row=0, column=4, padx=8)
+        ctk.CTkButton(aktionen, text="DB wiederherstellen…",
+                      command=self._db_wiederherstellen).grid(row=0, column=5, padx=8)
 
         verify_frame = ctk.CTkFrame(aktionen, fg_color="transparent")
-        verify_frame.grid(row=0, column=2, padx=8)
+        verify_frame.grid(row=0, column=6, padx=8)
         ctk.CTkLabel(verify_frame, text="Verify-Limit:").grid(row=0, column=0)
         self.entry_verify_limit = ctk.CTkEntry(verify_frame, width=70)
         self.entry_verify_limit.insert(0, "200")
@@ -225,6 +260,19 @@ class SpicaApp(ctk.CTk):
         self.dashboard_status = ctk.CTkLabel(self.frame_dashboard, text="",
                                              text_color="gray")
         self.dashboard_status.grid(row=3, column=0, sticky="w", padx=8, pady=8)
+
+        # Live-Log (Terminal-Ansicht fuer alle Aufgaben)
+        ctk.CTkLabel(self.frame_dashboard, text="Live-Log",
+                     font=ctk.CTkFont(size=14, weight="bold"),
+                     anchor="w").grid(row=4, column=0, sticky="w",
+                                      padx=8, pady=(4, 2))
+        self.dashboard_log_box = ctk.CTkTextbox(
+            self.frame_dashboard, wrap="word", height=240,
+            font=ctk.CTkFont(family="Consolas", size=12))
+        self.dashboard_log_box.grid(row=5, column=0, sticky="nsew",
+                                    padx=8, pady=(0, 8))
+        self.dashboard_log_box.configure(state="disabled")
+        self.frame_dashboard.grid_rowconfigure(5, weight=1)
 
     def _aktualisiere_dashboard(self):
         try:
@@ -257,6 +305,163 @@ class SpicaApp(ctk.CTk):
             lambda c: c.verify(katalog="simbad", limit=limit,
                                stop_event=self.stop_event),
             fertig_callback=lambda: self.dashboard_status.configure(text="Verify beendet."))
+
+    def _update_pruefen(self):
+        """Prueft manuell nach neuen SPICA-Versionen auf GitHub."""
+        self.dashboard_status.configure(text="Pruefe nach Updates...")
+
+        def run():
+            ergebnis = geprueft_aktuellste_version()
+            self.log_queue.put(("update_fertig", ergebnis))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _backup_erstellen(self):
+        """Erstellt manuell ein Datenbank-Backup."""
+        self.dashboard_status.configure(text="Erstelle Backup...")
+
+        def run():
+            pfad = backup_erstellen(
+                self.config.datenbank_pfad,
+                self.config.backup_ordner,
+                self.config.backup_max_anzahl,
+            )
+            self.log_queue.put(("backup_fertig", pfad))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _db_wiederherstellen(self):
+        """Liest eine externe DB-Datei (z. B. Backup) in das Programm ein.
+
+        Ablauf: Datei waehlen -> Inhalt pruefen -> Bestaetigung ->
+        Sicherheits-Backup der aktuellen DB -> Datei ersetzen -> neu oeffnen.
+        """
+        pfad = filedialog.askopenfilename(
+            title="Datenbank-Datei auswählen",
+            filetypes=[("SQLite-Datenbank", "*.db"), ("Alle Dateien", "*.*")])
+        if not pfad:
+            return
+
+        # Inhalt der ausgewaehlten Datei pruefen (read-only)
+        try:
+            conn = sqlite3.connect(f"file:{pfad}?mode=ro", uri=True)
+            n_kand = conn.execute("SELECT COUNT(*) FROM kandidaten").fetchone()[0]
+            n_kach = conn.execute("SELECT COUNT(*) FROM kacheln").fetchone()[0]
+            conn.close()
+        except sqlite3.Error as e:
+            self.dashboard_status.configure(
+                text=f"Ungueltige Datenbank-Datei: {e}", text_color="#a53f3f")
+            return
+
+        if not messagebox.askyesno(
+                "Datenbank wiederherstellen",
+                f"Ausgewaehlte Datei: {Path(pfad).name}\n"
+                f"Enthaelt: {n_kand} Kandidaten, {n_kach} Kacheln\n\n"
+                "Die AKTUELLE Datenbank wird UeBERSCHRIEBEN.\n"
+                "Zuvor wird automatisch ein Sicherheits-Backup erstellt.\n\n"
+                "Fortfahren?"):
+            return
+
+        # Sicherheits-Backup der aktuellen DB, dann ersetzen und neu oeffnen
+        backup_erstellen(self.config.datenbank_pfad,
+                         self.config.backup_ordner,
+                         self.config.backup_max_anzahl)
+        self.db.close()
+        ok = datenbank_datei_ersetzen(pfad, self.config.datenbank_pfad)
+        self.db = Datenbank(self.config.datenbank_pfad)
+
+        if ok:
+            self.dashboard_status.configure(
+                text=f"Datenbank geladen: {n_kand} Kandidaten, {n_kach} Kacheln",
+                text_color="gray")
+            self._log_append(
+                f"Datenbank wiederhergestellt: {pfad} "
+                f"({n_kand} Kandidaten, {n_kach} Kacheln)")
+            self._aktualisiere_dashboard()
+            if self._aktive_tab == "kandidaten":
+                self._kandidaten_laden()
+        else:
+            self.dashboard_status.configure(
+                text="Wiederherstellung fehlgeschlagen (Details im Log).",
+                text_color="#a53f3f")
+
+    def _auto_backup_und_update_check(self):
+        """Wird beim Start aufgerufen: Auto-Backup + Update-Check."""
+        if self.config.backup_bei_start:
+            pfad = backup_erstellen(
+                self.config.datenbank_pfad,
+                self.config.backup_ordner,
+                self.config.backup_max_anzahl,
+            )
+            if pfad:
+                self._log_append(f"Auto-Backup: {pfad.name}")
+
+        if self.config.update_check_aktiv:
+            def run():
+                ergebnis = geprueft_aktuellste_version()
+                self.log_queue.put(("update_fertig", ergebnis))
+            threading.Thread(target=run, daemon=True).start()
+
+    def _config_editor_oeffnen(self):
+        """Oeffnet einen Dialog zum Bearbeiten der wichtigsten Config-Werte."""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("SPICA Konfiguration")
+        dlg.geometry("500x600")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        cfg = self.config
+        felder = [
+            ("kandidaten_max_mag_r", "Max. Magnitude (leer = aus)", "22.5"),
+            ("match_radius_arcsec", "Match-Radius [arcsec]", "3.0"),
+            ("min_detections", "Min. Detektionen (PS1)", "2"),
+            ("extended_schwelle", "Morphologie-Schwelle (PSF-Kron)", "0.05"),
+            ("variabilitaet_schwelle_mag", "Variabilitaets-Schwelle [mag]", "0.3"),
+            ("variabilitaet_min_epochen", "Min. Epochen fuer Variabilitaet", "5"),
+            ("farbe_gr_min", "Farbfenster g-r min", "-0.5"),
+            ("farbe_gr_max", "Farbfenster g-r max", "2.5"),
+            ("farbe_ri_min", "Farbfenster r-i min", "-0.5"),
+            ("farbe_ri_max", "Farbfenster r-i max", "2.0"),
+            ("worker_anzahl", "Parallele Worker", "4"),
+            ("anfragen_intervall_sekunden", "Anfragen-Intervall [s]", "1.0"),
+            ("pause_sekunden", "Pause zwischen Kacheln [s]", "3.0"),
+        ]
+
+        entries = {}
+        for i, (attr, label, default) in enumerate(felder):
+            ctk.CTkLabel(dlg, text=label, anchor="w").grid(
+                row=i, column=0, sticky="w", padx=20, pady=4)
+            entry = ctk.CTkEntry(dlg, width=120)
+            aktueller = getattr(cfg, attr, default)
+            entry.insert(0, str(aktueller if aktueller is not None else ""))
+            entry.grid(row=i, column=1, padx=20, pady=4)
+            entries[attr] = entry
+
+        def speichern():
+            for attr, entry in entries.items():
+                wert_str = entry.get().strip()
+                aktuell = getattr(cfg, attr)
+                try:
+                    if wert_str == "":
+                        neu = None
+                    elif isinstance(aktuell, bool):
+                        neu = wert_str.lower() in ("1", "true", "ja")
+                    elif isinstance(aktuell, int):
+                        neu = int(wert_str)
+                    else:
+                        neu = float(wert_str)
+                    setattr(cfg, attr, neu)
+                except ValueError:
+                    pass  # Ungueltige Werte ignorieren
+            self.dashboard_status.configure(text="Konfiguration aktualisiert.")
+            dlg.destroy()
+
+        btn_frame = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_frame.grid(row=len(felder), column=0, columnspan=2, pady=16)
+        ctk.CTkButton(btn_frame, text="Speichern",
+                      command=speichern).grid(row=0, column=0, padx=8)
+        ctk.CTkButton(btn_frame, text="Abbrechen",
+                      command=dlg.destroy).grid(row=0, column=1, padx=8)
 
     # --------------------------------------------------------------- Scan
 
@@ -338,10 +543,13 @@ class SpicaApp(ctk.CTk):
         self.scan_status.configure(text="Scan laeuft..." if aktiv else "Bereit.")
 
     def _log_append(self, zeile: str):
-        self.log_box.configure(state="normal")
-        self.log_box.insert("end", zeile + "\n")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
+        # Scan-Tab und Dashboard-Live-Log gleichzeitig beschicken
+        scan_box = getattr(self, "log_box", None)
+        if scan_box is not None:
+            _textbox_append(scan_box, zeile)
+        dashboard_box = getattr(self, "dashboard_log_box", None)
+        if dashboard_box is not None:
+            _textbox_append(dashboard_box, zeile, max_lines=5000)
 
     # ---------------------------------------------------------- Kandidaten
 
@@ -349,7 +557,7 @@ class SpicaApp(ctk.CTk):
         self.frame_kandidaten = ctk.CTkFrame(self)
         self.frame_kandidaten.grid_columnconfigure(0, weight=3)
         self.frame_kandidaten.grid_columnconfigure(1, weight=2)
-        self.frame_kandidaten.grid_rowconfigure(2, weight=1)
+        self.frame_kandidaten.grid_rowconfigure(3, weight=1)
 
         ctk.CTkLabel(self.frame_kandidaten, text="Kandidaten",
                      font=ctk.CTkFont(size=24, weight="bold")).grid(
@@ -386,25 +594,59 @@ class SpicaApp(ctk.CTk):
         ctk.CTkButton(filter_frame, text="Liste aktualisieren",
                       command=self._kandidaten_laden).grid(row=0, column=8)
 
+        # Batch-Aktionen (Mehrfachauswahl in der Liste)
+        batch_frame = ctk.CTkFrame(self.frame_kandidaten, fg_color="transparent")
+        batch_frame.grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
+        ctk.CTkLabel(batch_frame, text="Auswahl:", text_color="gray").grid(
+            row=0, column=0, padx=(0, 6))
+        self.btn_batch_interessant = ctk.CTkButton(
+            batch_frame, text="Als interessant", width=110, height=24,
+            command=lambda: self._batch_review("interessant"))
+        self.btn_batch_interessant.grid(row=0, column=1, padx=4)
+        self.btn_batch_verwerfen = ctk.CTkButton(
+            batch_frame, text="Verwerfen", width=90, height=24,
+            fg_color="#a53f3f", hover_color="#8a3232",
+            command=lambda: self._batch_review("verworfen"))
+        self.btn_batch_verwerfen.grid(row=0, column=2, padx=4)
+        self.btn_batch_offen = ctk.CTkButton(
+            batch_frame, text="Wieder offen", width=100, height=24,
+            command=lambda: self._batch_review("offen"))
+        self.btn_batch_offen.grid(row=0, column=3, padx=4)
+        self.btn_export = ctk.CTkButton(
+            batch_frame, text="Export…", width=90, height=24,
+            command=self._export_dialog)
+        self.btn_export.grid(row=0, column=4, padx=(12, 4))
+        self.btn_farb_diagramm = ctk.CTkButton(
+            batch_frame, text="Farb-Diagramm", width=110, height=24,
+            command=self._farb_diagramm_zeigen)
+        self.btn_farb_diagramm.grid(row=0, column=5, padx=4)
+
         # Liste (Treeview)
         listen_frame = ctk.CTkFrame(self.frame_kandidaten)
-        listen_frame.grid(row=2, column=0, sticky="nsew", padx=(8, 4), pady=8)
+        listen_frame.grid(row=3, column=0, sticky="nsew", padx=(8, 4), pady=8)
         listen_frame.grid_rowconfigure(0, weight=1)
         listen_frame.grid_columnconfigure(0, weight=1)
 
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("Treeview", background="#242424", fieldbackground="#242424",
-                        foreground="#e6e6e6", rowheight=26, borderwidth=0)
-        style.map("Treeview", background=[("selected", "#1f6aa5")],
-                  foreground=[("selected", "#ffffff")])
-        style.configure("Treeview.Heading", background="#2f2f2f",
-                        foreground="#e6e6e6", relief="flat")
-        style.map("Treeview.Heading", background=[("active", "#3a3a3a")])
+        dunkel = ctk.get_appearance_mode().lower() == "dark"
+        bg = "#242424" if dunkel else "#f0f0f0"
+        fg = "#e6e6e6" if dunkel else "#1a1a1a"
+        heading_bg = "#2f2f2f" if dunkel else "#e0e0e0"
+        heading_active = "#3a3a3a" if dunkel else "#d0d0d0"
+        sel_bg = "#1f6aa5"
+        sel_fg = "#ffffff"
+        style.configure("Treeview", background=bg, fieldbackground=bg,
+                        foreground=fg, rowheight=26, borderwidth=0)
+        style.map("Treeview", background=[("selected", sel_bg)],
+                  foreground=[("selected", sel_fg)])
+        style.configure("Treeview.Heading", background=heading_bg,
+                        foreground=fg, relief="flat")
+        style.map("Treeview.Heading", background=[("active", heading_active)])
 
         spalten = ("obj_id", "ra", "dec", "mag", "typ", "grund", "status", "geprueft")
         self.baum = ttk.Treeview(listen_frame, columns=spalten,
-                                 show="headings", selectmode="browse")
+                                 show="headings", selectmode="extended")
         for name, titel, breite in [
                 ("obj_id", "objID", 170), ("ra", "RA", 85), ("dec", "Dec", 85),
                 ("mag", "Mag", 55), ("typ", "Typ", 85), ("grund", "Grund", 150),
@@ -420,7 +662,7 @@ class SpicaApp(ctk.CTk):
 
         # Detailbereich
         self.detail_frame = ctk.CTkFrame(self.frame_kandidaten)
-        self.detail_frame.grid(row=2, column=1, sticky="nsew", padx=(4, 8), pady=8)
+        self.detail_frame.grid(row=3, column=1, sticky="nsew", padx=(4, 8), pady=8)
         self.detail_frame.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(self.detail_frame, text="Details",
@@ -441,18 +683,67 @@ class SpicaApp(ctk.CTk):
             command=self._cutout_download, state="disabled")
         self.cutout_button.grid(row=3, column=0, padx=14, pady=(0, 6))
 
+        # Variabilitaet + Lichtkurve
+        var_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
+        var_frame.grid(row=4, column=0, padx=14, pady=(0, 6))
         self.var_button = ctk.CTkButton(
-            self.detail_frame, text="Variabilitaet pruefen",
+            var_frame, text="Variabilitaet pruefen", width=160,
             command=self._variabilitaet_pruefen, state="disabled")
-        self.var_button.grid(row=4, column=0, padx=14, pady=(0, 6))
+        self.var_button.grid(row=0, column=0, padx=(0, 6))
+        self.lightcurve_button = ctk.CTkButton(
+            var_frame, text="Lichtkurve plotten", width=140,
+            command=self._lichtkurve_plotten, state="disabled")
+        self.lightcurve_button.grid(row=0, column=1, padx=(0, 6))
+        self.spektrum_button = ctk.CTkButton(
+            var_frame, text="SDSS Spektrum", width=120,
+            command=self._sdss_spektrum_zeigen, state="disabled")
+        self.spektrum_button.grid(row=0, column=2)
         self.var_ergebnis = ctk.CTkLabel(self.detail_frame, text="",
                                          text_color="gray", wraplength=340,
                                          justify="left")
         self.var_ergebnis.grid(row=5, column=0, padx=14, pady=(0, 6))
 
+        # Online-Info (SIMBAD/NED/Gaia)
+        self.online_button = ctk.CTkButton(
+            self.detail_frame, text="Online-Info abrufen",
+            command=self._online_info_abrufen, state="disabled")
+        self.online_button.grid(row=6, column=0, padx=14, pady=(0, 4))
+        self.online_text = ctk.CTkTextbox(self.detail_frame, height=80, wrap="word",
+                                          font=ctk.CTkFont(family="Consolas", size=11))
+        self.online_text.grid(row=7, column=0, sticky="ew", padx=14, pady=(0, 4))
+        self.online_text.configure(state="disabled")
+
+        # TNS + Browser-Links
+        link_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
+        link_frame.grid(row=8, column=0, sticky="ew", padx=14, pady=(0, 4))
+        self.tns_button = ctk.CTkButton(
+            link_frame, text="TNS pruefen", width=100, height=24,
+            command=self._tns_pruefen, state="disabled")
+        self.tns_button.grid(row=0, column=0, padx=(0, 4))
+        self.link_simbad = ctk.CTkButton(
+            link_frame, text="SIMBAD", width=70, height=24,
+            command=lambda: self._browser_oeffnen("SIMBAD"), state="disabled")
+        self.link_simbad.grid(row=0, column=1, padx=2)
+        self.link_ned = ctk.CTkButton(
+            link_frame, text="NED", width=50, height=24,
+            command=lambda: self._browser_oeffnen("NED"), state="disabled")
+        self.link_ned.grid(row=0, column=2, padx=2)
+        self.link_legacy = ctk.CTkButton(
+            link_frame, text="Legacy", width=65, height=24,
+            command=lambda: self._browser_oeffnen("Legacy Surveys"), state="disabled")
+        self.link_legacy.grid(row=0, column=3, padx=2)
+        self.link_aladin = ctk.CTkButton(
+            link_frame, text="Aladin", width=60, height=24,
+            command=self._aladin_oeffnen, state="disabled")
+        self.link_aladin.grid(row=0, column=4, padx=2)
+        self.tns_ergebnis = ctk.CTkLabel(self.detail_frame, text="",
+                                         text_color="gray", wraplength=340,
+                                         justify="left")
+        self.tns_ergebnis.grid(row=9, column=0, padx=14, pady=(0, 4))
+
         # Review-Workflow
         review_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
-        review_frame.grid(row=6, column=0, sticky="ew", padx=14, pady=(4, 4))
+        review_frame.grid(row=10, column=0, sticky="ew", padx=14, pady=(4, 4))
         self.btn_interessant = ctk.CTkButton(
             review_frame, text="Als interessant", width=110,
             command=lambda: self._review_setzen("interessant"), state="disabled")
@@ -468,7 +759,7 @@ class SpicaApp(ctk.CTk):
         self.btn_offen.grid(row=0, column=2, padx=6)
 
         notiz_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
-        notiz_frame.grid(row=7, column=0, sticky="ew", padx=14, pady=(0, 12))
+        notiz_frame.grid(row=11, column=0, sticky="ew", padx=14, pady=(0, 12))
         notiz_frame.grid_columnconfigure(0, weight=1)
         self.entry_notiz = ctk.CTkEntry(notiz_frame, placeholder_text="Notiz zum Kandidaten...")
         self.entry_notiz.grid(row=0, column=0, sticky="ew", padx=(0, 6))
@@ -530,7 +821,10 @@ class SpicaApp(ctk.CTk):
                  f"NED: {'ok' if row['ned_geprueft'] else 'OFFEN'}\n"
                  f"AllWISE: {'ok' if row['allwise_geprueft'] else 'OFFEN'}  "
                  f"2MASS: {'ok' if row['twomass_geprueft'] else 'OFFEN'}  "
-                 f"SDSS: {'ok' if row['sdss_geprueft'] else 'OFFEN'}")
+                 f"SDSS: {'ok' if row['sdss_geprueft'] else 'OFFEN'}\n"
+                 f"CatWISE: {'ok' if row['catwise_geprueft'] else 'OFFEN'}  "
+                 f"VLASS: {'ok' if row['vlass_geprueft'] else 'OFFEN'}  "
+                 f"eROSITA: {'ok' if row['erosita_geprueft'] else 'OFFEN'}")
         text = (f"objID:    {row['obj_id']}\n"
                 f"RA/Dec:   {row['ra']:.5f} / {row['dec']:.5f}\n"
                 f"Mag g/r/i: {row['mag_g']} / {row['mag_r']} / {row['mag_i']}\n"
@@ -543,6 +837,17 @@ class SpicaApp(ctk.CTk):
                 f"{'  Notiz: ' + row['notiz'] if row['notiz'] else ''}\n"
                 f"Kachel:   {row['pixel_id']}\n"
                 f"{flags}")
+        # Eigenbewegung und TNS anfuegen, falls vorhanden
+        extras = []
+        if row["pm_ra"] is not None and row["pm_dec"] is not None:
+            import math
+            pm_gesamt = math.hypot(row["pm_ra"], row["pm_dec"])
+            extras.append(f"Eigenbewegung: {pm_gesamt:.1f} mas/yr "
+                          f"(RA={row['pm_ra']:.1f}, Dec={row['pm_dec']:.1f})")
+        if row["tns_geprueft"]:
+            extras.append(f"TNS: {row['tns_name'] or 'kein Treffer'}")
+        if extras:
+            text += "\n" + "\n".join(extras)
         self.detail_text.configure(state="normal")
         self.detail_text.delete("1.0", "end")
         self.detail_text.insert("1.0", text)
@@ -561,10 +866,33 @@ class SpicaApp(ctk.CTk):
             self._cutout_ref = None
             self.cutout_label.configure(image=None, text="Kein Cutout vorhanden")
 
-        for btn in (self.cutout_button, self.var_button, self.btn_interessant,
-                    self.btn_verwerfen, self.btn_offen, self.btn_notiz):
+        for btn in (self.cutout_button, self.var_button, self.lightcurve_button,
+                    self.spektrum_button, self.btn_interessant,
+                    self.btn_verwerfen, self.btn_offen, self.btn_notiz,
+                    self.online_button, self.tns_button,
+                    self.link_simbad, self.link_ned, self.link_legacy,
+                    self.link_aladin):
             btn.configure(state="normal")
         self.var_ergebnis.configure(text="")
+        self.tns_ergebnis.configure(text="")
+
+        # Gecachte Online-Info anzeigen
+        self.online_text.configure(state="normal")
+        self.online_text.delete("1.0", "end")
+        if row["online_info"]:
+            self.online_text.insert("1.0", row["online_info"])
+        else:
+            self.online_text.insert("1.0", "(noch keine Online-Info abgerufen)")
+        self.online_text.configure(state="disabled")
+
+        # TNS-Ergebnis anzeigen
+        if row["tns_geprueft"]:
+            if row["tns_name"]:
+                self.tns_ergebnis.configure(
+                    text=f"TNS: {row['tns_name']} bekannt",
+                    text_color="#e0a030")
+            else:
+                self.tns_ergebnis.configure(text="TNS: kein Treffer", text_color="gray")
 
     def _review_setzen(self, status: str):
         row = self.ausgewaehlter_kandidat
@@ -610,6 +938,147 @@ class SpicaApp(ctk.CTk):
 
         threading.Thread(target=run, daemon=True).start()
 
+    def _lichtkurve_plotten(self):
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        self.lightcurve_button.configure(state="disabled", text="Lade...")
+
+        def run():
+            try:
+                import matplotlib
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+                import numpy as np
+                import astropy.units as u
+                from astropy.coordinates import SkyCoord
+                from .catalogs.panstarrs import PanstarrsKatalog, FILTER_ID_BAND, flux_zu_mag
+                from .catalogs.common import spalte_als_floats
+
+                crawler = Crawler(self.config)
+                try:
+                    coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg, frame="icrs")
+                    det = crawler.panstarrs.detektionen_fuer_obj(row["obj_id"], coord)
+                    if det is None or len(det) == 0:
+                        self.log_queue.put(("log", "Keine Detektionen fuer Lichtkurve gefunden."))
+                        self.log_queue.put(("lightcurve_fertig", (row["id"], False)))
+                        return
+
+                    filter_id = spalte_als_floats(det["filterID"]).astype(int)
+                    obs_time = spalte_als_floats(det["obsTime"])
+                    flux = spalte_als_floats(det["psfFlux"])
+                    mag = flux_zu_mag(flux)
+
+                    fig, ax = plt.subplots(figsize=(8, 5), dpi=100)
+                    fig.patch.set_facecolor("#1a1a1a")
+                    ax.set_facecolor("#242424")
+
+                    farben = {"g": "#4ecdc4", "r": "#ff6b6b", "i": "#ffe66d",
+                              "z": "#a8e6cf", "y": "#dda0dd"}
+                    for fid, band in FILTER_ID_BAND.items():
+                        maske = (filter_id == fid) & np.isfinite(mag) & np.isfinite(obs_time)
+                        if maske.sum() == 0:
+                            continue
+                        t = obs_time[maske]
+                        m = mag[maske]
+                        t_rel = t - t.min()
+                        ax.plot(t_rel, m, "o", color=farben.get(band, "white"),
+                                label=f"{band} (n={maske.sum()})", markersize=4, alpha=0.8)
+
+                    ax.invert_yaxis()
+                    ax.set_xlabel("Zeit seit erster Beobachtung [Tage]", color="white")
+                    ax.set_ylabel("Magnitude (AB)", color="white")
+                    ax.set_title(f"Lichtkurve: {row['obj_id']}", color="white")
+                    ax.tick_params(colors="white")
+                    ax.legend(facecolor="#242424", labelcolor="white")
+                    for spine in ax.spines.values():
+                        spine.set_color("gray")
+
+                    pfad = filedialog.asksaveasfilename(
+                        defaultextension=".png",
+                        filetypes=[("PNG", "*.png")],
+                        initialfile=f"spica_lichtkurve_{row['obj_id']}.png")
+                    if pfad:
+                        fig.savefig(pfad, facecolor=fig.get_facecolor())
+                        self.log_queue.put(("log", f"Lichtkurve gespeichert: {pfad}"))
+                    plt.close(fig)
+                    self.log_queue.put(("lightcurve_fertig", (row["id"], True)))
+                finally:
+                    crawler.db.close()
+            except ImportError:
+                self.log_queue.put(("log", "matplotlib nicht verfuegbar."))
+                self.log_queue.put(("lightcurve_fertig", (row["id"], False)))
+            except Exception as e:
+                self.log_queue.put(("log", f"Lichtkurven-Fehler: {e}"))
+                self.log_queue.put(("lightcurve_fertig", (row["id"], False)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _sdss_spektrum_zeigen(self):
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        self.spektrum_button.configure(state="disabled", text="Lade...")
+
+        def run():
+            try:
+                import matplotlib
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+                import numpy as np
+                import astropy.units as u
+                from astropy.coordinates import SkyCoord
+                from .catalogs.sdss import SdssKatalog
+
+                crawler = Crawler(self.config)
+                try:
+                    coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg,
+                                     frame="icrs")
+                    ergebnis = crawler.sdss.spektrum_abfragen(coord)
+                    if ergebnis is None:
+                        self.log_queue.put(("log", "Kein SDSS-Spektrum verfuegbar."))
+                        self.log_queue.put(("spektrum_fertig", (row["id"], False)))
+                        return
+
+                    wellenlaenge, flux, modell = ergebnis
+                    fig, ax = plt.subplots(figsize=(10, 5), dpi=100)
+                    fig.patch.set_facecolor("#1a1a1a")
+                    ax.set_facecolor("#242424")
+
+                    ax.plot(wellenlaenge, flux, color="#4ecdc4", linewidth=0.5,
+                            label="Flux")
+                    if modell is not None:
+                        ax.plot(wellenlaenge, modell, color="#ff6b6b",
+                                linewidth=1.0, label="Modell", alpha=0.8)
+
+                    ax.set_xlabel("Wellenlaenge [Angstrom]", color="white")
+                    ax.set_ylabel("Flux [10$^{-17}$ erg/s/cm$^2$/A]", color="white")
+                    ax.set_title(f"SDSS Spektrum: {row['obj_id']}", color="white")
+                    ax.tick_params(colors="white")
+                    ax.legend(facecolor="#242424", labelcolor="white")
+                    for spine in ax.spines.values():
+                        spine.set_color("gray")
+
+                    pfad = filedialog.asksaveasfilename(
+                        defaultextension=".png",
+                        filetypes=[("PNG", "*.png")],
+                        initialfile=f"spica_spektrum_{row['obj_id']}.png")
+                    if pfad:
+                        fig.savefig(pfad, facecolor=fig.get_facecolor())
+                        self.log_queue.put(("log", f"Spektrum gespeichert: {pfad}"))
+                    plt.close(fig)
+                    self.log_queue.put(("spektrum_fertig", (row["id"], True)))
+                finally:
+                    crawler.db.close()
+            except ImportError:
+                self.log_queue.put(("log", "matplotlib nicht verfuegbar."))
+                self.log_queue.put(("spektrum_fertig", (row["id"], False)))
+            except Exception as e:
+                self.log_queue.put(("log", f"Spektrum-Fehler: {e}"))
+                self.log_queue.put(("spektrum_fertig", (row["id"], False)))
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _cutout_download(self):
         row = self.ausgewaehlter_kandidat
         if row is None:
@@ -631,6 +1100,208 @@ class SpicaApp(ctk.CTk):
                 crawler.db.close()
 
         threading.Thread(target=run, daemon=True).start()
+
+    # ------------------------------------------------- Online-Info / TNS / Links
+
+    def _online_info_abrufen(self):
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        self.online_button.configure(state="disabled", text="Lade...")
+        self.online_text.configure(state="normal")
+        self.online_text.delete("1.0", "end")
+        self.online_text.insert("1.0", "Frage SIMBAD, NED und Gaia ab...")
+        self.online_text.configure(state="disabled")
+
+        def run():
+            try:
+                ergebnis = online_info_abfragen(
+                    self.config, row["ra"], row["dec"])
+                self.log_queue.put(("online_fertig", (row["id"], ergebnis)))
+            except Exception as e:
+                self.log_queue.put(("online_fertig", (row["id"], {"fehler": str(e)})))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _tns_pruefen(self):
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        self.tns_button.configure(state="disabled", text="Pruefe...")
+        self.tns_ergebnis.configure(text="Frage TNS ab...")
+
+        def run():
+            try:
+                name, gefunden = tns_pruefen(self.config, row["ra"], row["dec"])
+                self.log_queue.put(("tns_fertig", (row["id"], name, gefunden)))
+            except Exception as e:
+                self.log_queue.put(("tns_fertig", (row["id"], "", False)))
+                self.log_queue.put(("log", f"TNS-Fehler: {e}"))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _browser_oeffnen(self, dienst: str):
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        links = browser_links(row["ra"], row["dec"])
+        url = links.get(dienst)
+        if url:
+            webbrowser.open(url)
+
+    def _aladin_oeffnen(self):
+        """Oeffnet die Online-AladinLite-App mit der Objektposition."""
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        try:
+            url = aladin_oeffnen(row["ra"], row["dec"], row["obj_id"])
+            self._log_append(f"Aladin Lite geoeffnet: {url}")
+        except Exception as e:
+            self._log_append(f"Aladin-Fehler: {e}")
+
+    # ------------------------------------------------------- Batch / Export / Plots
+
+    def _batch_review(self, status: str):
+        auswahl = self.baum.selection()
+        if not auswahl:
+            return
+        for iid in auswahl:
+            row = self._kandidaten_map.get(iid)
+            if row is not None:
+                self.db.review_setzen(row["id"], status)
+        self._kandidaten_laden()
+
+    def _export_dialog(self):
+        """Dialog: Export der Kandidatenliste als CSV, HTML oder XML."""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Kandidaten exportieren")
+        dlg.geometry("380x240")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(dlg, text="Format:", anchor="w").grid(
+            row=0, column=0, sticky="w", padx=20, pady=(18, 6))
+        option_format = ctk.CTkOptionMenu(
+            dlg, values=["CSV", "HTML", "XML"], width=160)
+        option_format.set("CSV")
+        option_format.grid(row=0, column=1, sticky="w", padx=20, pady=(18, 6))
+
+        ctk.CTkLabel(dlg, text="Umfang:", anchor="w").grid(
+            row=1, column=0, sticky="w", padx=20, pady=6)
+        option_umfang = ctk.CTkOptionMenu(
+            dlg, values=["Alle Kandidaten (inkl. verworfene)", "Nur aktive"],
+            width=240)
+        option_umfang.set("Alle Kandidaten (inkl. verworfene)")
+        option_umfang.grid(row=1, column=1, sticky="w", padx=20, pady=6)
+
+        ctk.CTkLabel(
+            dlg, text="Alle Formate enthalten dieselbe umfassende\n"
+                      "Spaltenmenge (Positionen, Helligkeiten, Flags,\n"
+                      "Review-Status, Eigenbewegung, TNS u. a.).",
+            text_color="gray", justify="left", anchor="w").grid(
+            row=2, column=0, columnspan=2, sticky="w", padx=20, pady=6)
+
+        def ausfuehren():
+            self._export_ausfuehren(
+                option_format.get(), option_umfang.get(), dlg)
+
+        btn_frame = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_frame.grid(row=3, column=0, columnspan=2, pady=16)
+        ctk.CTkButton(btn_frame, text="Exportieren…",
+                      command=ausfuehren).grid(row=0, column=0, padx=8)
+        ctk.CTkButton(btn_frame, text="Abbrechen",
+                      command=dlg.destroy).grid(row=0, column=1, padx=8)
+
+    def _export_ausfuehren(self, format_name: str, umfang: str, dlg):
+        """Fuehrt den Export mit gewaehltem Format und Umfang aus."""
+        fmt = format_name.lower()
+        nur_aktive = umfang.startswith("Nur")
+        rows = self.db.alle_kandidaten(nur_aktive=nur_aktive)
+        if not rows:
+            self._log_append("Export: keine Kandidaten vorhanden.")
+            dlg.destroy()
+            return
+
+        ext = {"csv": ".csv", "html": ".html", "xml": ".xml"}[fmt]
+        pfad = filedialog.asksaveasfilename(
+            defaultextension=ext,
+            filetypes=[(format_name, f"*{ext}")],
+            initialfile=f"spica_kandidaten{ext}")
+        if not pfad:
+            return
+
+        funktion = {"csv": export_csv, "html": export_html, "xml": export_xml}[fmt]
+        try:
+            funktion(rows, pfad)
+            self._log_append(
+                f"Export ({format_name}): {len(rows)} Kandidaten -> {pfad}")
+        except OSError as e:
+            self._log_append(f"Export fehlgeschlagen: {e}")
+        dlg.destroy()
+
+    def _farb_diagramm_zeigen(self):
+        rows = self.db.alle_kandidaten(nur_aktive=True)
+        if not rows:
+            return
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except ImportError:
+            self._log_append("matplotlib nicht verfuegbar.")
+            return
+
+        gr = [r["farb_gr"] for r in rows if r["farb_gr"] is not None]
+        ri = [r["farb_ri"] for r in rows if r["farb_ri"] is not None]
+        if not gr or not ri:
+            self._log_append("Keine Farbdaten fuer Diagramm verfuegbar.")
+            return
+
+        # Nur Paare verwenden, bei denen beide Werte vorhanden sind
+        paare = [(r["farb_gr"], r["farb_ri"], r["mensch_status"])
+                 for r in rows
+                 if r["farb_gr"] is not None and r["farb_ri"] is not None]
+        if not paare:
+            return
+
+        fig, ax = plt.subplots(figsize=(6, 5), dpi=100)
+        fig.patch.set_facecolor("#1a1a1a")
+        ax.set_facecolor("#242424")
+
+        for status, color, label in [
+            ("offen", "#3b8ed0", "offen"),
+            ("interessant", "#e0a030", "interessant"),
+            ("verworfen", "#a53f3f", "verworfen"),
+        ]:
+            xs = [p[0] for p in paare if p[2] == status]
+            ys = [p[1] for p in paare if p[2] == status]
+            if xs:
+                ax.scatter(xs, ys, c=color, label=label, alpha=0.7, s=20)
+
+        # Stellares Fenster markieren
+        cfg = self.config
+        ax.axvline(cfg.farbe_gr_min, color="gray", linestyle="--", alpha=0.5)
+        ax.axvline(cfg.farbe_gr_max, color="gray", linestyle="--", alpha=0.5)
+        ax.axhline(cfg.farbe_ri_min, color="gray", linestyle="--", alpha=0.5)
+        ax.axhline(cfg.farbe_ri_max, color="gray", linestyle="--", alpha=0.5)
+
+        ax.set_xlabel("g - r", color="white")
+        ax.set_ylabel("r - i", color="white")
+        ax.set_title("Farb-Farb-Diagramm", color="white")
+        ax.tick_params(colors="white")
+        ax.legend(facecolor="#242424", labelcolor="white")
+        for spine in ax.spines.values():
+            spine.set_color("gray")
+
+        pfad = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            filetypes=[("PNG", "*.png")],
+            initialfile="spica_farb_diagramm.png")
+        if pfad:
+            fig.savefig(pfad, facecolor=fig.get_facecolor())
+            self._log_append(f"Farb-Diagramm gespeichert: {pfad}")
+        plt.close(fig)
 
     # ---------------------------------------------------------------- Info
 
@@ -748,6 +1419,64 @@ class SpicaApp(ctk.CTk):
                                 anzeige_text = self.var_ergebnis.cget("text")
                                 self._detail_anzeigen(frisch)
                                 self.var_ergebnis.configure(text=anzeige_text)
+                elif art == "online_fertig":
+                    kandidat_id, ergebnis = wert
+                    self.online_button.configure(state="normal", text="Online-Info abrufen")
+                    if "fehler" in ergebnis:
+                        self.online_text.configure(state="normal")
+                        self.online_text.delete("1.0", "end")
+                        self.online_text.insert("1.0", f"Fehler: {ergebnis['fehler']}")
+                        self.online_text.configure(state="disabled")
+                    else:
+                        self.db.online_info_setzen(
+                            kandidat_id, ergebnis["text"],
+                            pm_ra=ergebnis.get("pm_ra"),
+                            pm_dec=ergebnis.get("pm_dec"))
+                        self.online_text.configure(state="normal")
+                        self.online_text.delete("1.0", "end")
+                        self.online_text.insert("1.0", ergebnis["text"])
+                        self.online_text.configure(state="disabled")
+                        if self.ausgewaehlter_kandidat is not None:
+                            frisch = self.db.kandidat_nach_id(kandidat_id)
+                            if frisch is not None:
+                                self.ausgewaehlter_kandidat = frisch
+                elif art == "tns_fertig":
+                    kandidat_id, name, gefunden = wert
+                    self.tns_button.configure(state="normal", text="TNS pruefen")
+                    self.db.tns_setzen(kandidat_id, name if gefunden else "")
+                    if gefunden:
+                        self.tns_ergebnis.configure(
+                            text=f"TNS: {name} bekannt", text_color="#e0a030")
+                    else:
+                        self.tns_ergebnis.configure(
+                            text="TNS: kein Treffer", text_color="gray")
+                elif art == "lightcurve_fertig":
+                    kandidat_id, ok = wert
+                    self.lightcurve_button.configure(
+                        state="normal", text="Lichtkurve plotten")
+                elif art == "spektrum_fertig":
+                    kandidat_id, ok = wert
+                    self.spektrum_button.configure(
+                        state="normal", text="SDSS Spektrum")
+                elif art == "update_fertig":
+                    ergebnis = wert
+                    text = update_hinweis_text(ergebnis)
+                    if ergebnis["update_verfuegbar"]:
+                        self.dashboard_status.configure(
+                            text=text, text_color="#e0a030")
+                        self._log_append(f"UPDATE VERFUEGBAR: {ergebnis['neueste']}")
+                    else:
+                        self.dashboard_status.configure(
+                            text=text, text_color="gray")
+                elif art == "backup_fertig":
+                    pfad = wert
+                    if pfad:
+                        self.dashboard_status.configure(
+                            text=f"Backup erstellt: {pfad.name}", text_color="gray")
+                        self._log_append(f"Backup: {pfad}")
+                    else:
+                        self.dashboard_status.configure(
+                            text="Backup fehlgeschlagen.", text_color="#a53f3f")
         except queue.Empty:
             pass
         self.after(100, self._queue_polling)

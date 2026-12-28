@@ -54,8 +54,9 @@ from .catalogs.panstarrs import PanstarrsKatalog
 from .catalogs.simbad import SimbadKatalog
 from .catalogs.gaia import GaiaKatalog
 from .catalogs.ned import NedKatalog
-from .catalogs.irsa import AllWiseKatalog, TwoMassKatalog
+from .catalogs.irsa import AllWiseKatalog, TwoMassKatalog, CatWiseKatalog
 from .catalogs.sdss import SdssKatalog
+from .catalogs.tap_catalogs import VlassKatalog, ErositaKatalog
 from .catalogs.common import spalte_als_floats
 from .crossmatch import analysiere_abgleich
 from .filters import erweiterungs_maske, farb_indizes, farb_auffaellig
@@ -85,6 +86,9 @@ class Crawler:
         self.allwise = AllWiseKatalog(config)
         self.twomass = TwoMassKatalog(config)
         self.sdss = SdssKatalog(config)
+        self.catwise = CatWiseKatalog(config)
+        self.vlass = VlassKatalog(config)
+        self.erosita = ErositaKatalog(config)
         self.cutouts = CutoutDownloader(config)
 
     def _anfrage(self, fn, *args, **kwargs):
@@ -130,13 +134,21 @@ class Crawler:
         ned_tab, ned_ok = self._anfrage(self.ned.abfrage, coord, radius * cfg.nied_radius_faktor)
 
         allwise_tab = twomass_tab = sdss_tab = None
+        catwise_tab = vlass_tab = erosita_tab = None
         allwise_ok = twomass_ok = sdss_ok = False
+        catwise_ok = vlass_ok = erosita_ok = False
         if cfg.nutze_allwise:
             allwise_tab, allwise_ok = self._anfrage(self.allwise.abfrage, coord, radius)
         if cfg.nutze_twomass:
             twomass_tab, twomass_ok = self._anfrage(self.twomass.abfrage, coord, radius)
         if cfg.nutze_sdss:
             sdss_tab, sdss_ok = self._anfrage(self.sdss.abfrage, coord, radius)
+        if cfg.nutze_catwise:
+            catwise_tab, catwise_ok = self._anfrage(self.catwise.abfrage, coord, radius)
+        if cfg.nutze_vlass:
+            vlass_tab, vlass_ok = self._anfrage(self.vlass.abfrage, coord, radius)
+        if cfg.nutze_erosita:
+            erosita_tab, erosita_ok = self._anfrage(self.erosita.abfrage, coord, radius)
 
         if gaia_abgeschnitten:
             log.warning("Kachel %d: Gaia-Ergebnis am ROW_LIMIT (%d) - Kachel uebersprungen.",
@@ -173,6 +185,12 @@ class Crawler:
             bonus_referenzen["twomass"] = self.twomass.skycoord(twomass_tab)
         if sdss_ok and sdss_tab is not None:
             bonus_referenzen["sdss"] = self.sdss.skycoord(sdss_tab)
+        if catwise_ok and catwise_tab is not None:
+            bonus_referenzen["catwise"] = self.catwise.skycoord(catwise_tab)
+        if vlass_ok and vlass_tab is not None:
+            bonus_referenzen["vlass"] = self.vlass.skycoord(vlass_tab)
+        if erosita_ok and erosita_tab is not None:
+            bonus_referenzen["erosita"] = self.erosita.skycoord(erosita_tab)
 
         abgleich = analysiere_abgleich(
             quellen, best_mag, referenzen_mit_limit, bonus_referenzen,
@@ -183,8 +201,12 @@ class Crawler:
         gruende = list(abgleich["gruende"])
 
         # 4. Farb-Auffaelligkeiten promovieren (nur unbekannte Objekte)
+        #    mit Helligkeitslimit: schwache Objekte haben rauschempfindliche
+        #    Farben und wuerden sonst massenhaft zu Kandidaten promoviert.
         g_r, r_i = farb_indizes(ps)
         farb_mask = farb_auffaellig(g_r, r_i, cfg) & ~bekannt & ~maske
+        if cfg.farbe_promotion_max_mag is not None:
+            farb_mask &= np.isfinite(best_mag) & (best_mag <= cfg.farbe_promotion_max_mag)
         if farb_mask.any():
             maske |= farb_mask
             for i in np.where(farb_mask)[0]:
@@ -227,6 +249,7 @@ class Crawler:
              int(bool(erweitert[i])), pixel_id,
              int(simbad_ok), int(gaia_ok), int(ned_ok),
              int(allwise_ok), int(twomass_ok), int(sdss_ok),
+             int(catwise_ok), int(vlass_ok), int(erosita_ok),
              gruende_k[i], _or_none(g_r_k[i]), _or_none(r_i_k[i]))
             for i in range(len(kandidaten))
         ]
@@ -234,9 +257,10 @@ class Crawler:
 
         log.info("Kachel %d: %d PS1-Objekte, %d nach Filtern, %d Kandidaten "
                  "(%d neu, %d bereits bekannt), Referenzen: SIMBAD=%s Gaia=%s NED=%s "
-                 "AllWISE=%s 2MASS=%s SDSS=%s",
+                 "AllWISE=%s 2MASS=%s SDSS=%s CatWISE=%s VLASS=%s eROSITA=%s",
                  pixel_id, len(ps_roh), len(ps), len(kandidaten), neu, bestehend,
-                 simbad_ok, gaia_ok, ned_ok, allwise_ok, twomass_ok, sdss_ok)
+                 simbad_ok, gaia_ok, ned_ok, allwise_ok, twomass_ok, sdss_ok,
+                 catwise_ok, vlass_ok, erosita_ok)
 
         # 8. Optional Cutouts
         self._lade_cutouts(pixel_id)
@@ -362,7 +386,8 @@ class Crawler:
 
         client = {"simbad": self.simbad, "gaia": self.gaia, "ned": self.ned,
                   "allwise": self.allwise, "twomass": self.twomass,
-                  "sdss": self.sdss}[katalog]
+                  "sdss": self.sdss, "catwise": self.catwise,
+                  "vlass": self.vlass, "erosita": self.erosita}[katalog]
         geprueft = 0
         for row in offen:
             if stop_event is not None and stop_event.is_set():
@@ -395,7 +420,8 @@ class Crawler:
 
             self.db.kandidat_pruefung_aktualisieren(
                 row["id"], **{f"{katalog}_geprueft": True})
-            time.sleep(cfg.pause_sekunden)
+            if row is not offen[-1]:
+                time.sleep(cfg.pause_sekunden)
 
         log.info("Nachpruefung fertig: %d verworfen.", geprueft)
 

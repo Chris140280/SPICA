@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS kandidaten (
     allwise_geprueft INTEGER NOT NULL DEFAULT 0,
     twomass_geprueft INTEGER NOT NULL DEFAULT 0,
     sdss_geprueft   INTEGER NOT NULL DEFAULT 0,
+    catwise_geprueft INTEGER NOT NULL DEFAULT 0,
+    vlass_geprueft  INTEGER NOT NULL DEFAULT 0,
+    erosita_geprueft INTEGER NOT NULL DEFAULT 0,
     verworfen       INTEGER NOT NULL DEFAULT 0,
     verworfen_grund TEXT NOT NULL DEFAULT '',
     grund           TEXT NOT NULL DEFAULT '',
@@ -70,6 +73,12 @@ CREATE TABLE IF NOT EXISTS kandidaten (
     mensch_status   TEXT NOT NULL DEFAULT 'offen',
     notiz           TEXT NOT NULL DEFAULT '',
     cutout_pfad     TEXT,
+    online_info     TEXT,
+    online_info_abgerufen TEXT,
+    pm_ra           REAL,
+    pm_dec          REAL,
+    tns_geprueft    INTEGER NOT NULL DEFAULT 0,
+    tns_name        TEXT NOT NULL DEFAULT '',
     erstellt        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -81,6 +90,8 @@ CREATE INDEX IF NOT EXISTS idx_kandidaten_offen
     ON kandidaten (verworfen, simbad_geprueft, gaia_geprueft, ned_geprueft);
 CREATE INDEX IF NOT EXISTS idx_kandidaten_review
     ON kandidaten (mensch_status, verworfen);
+CREATE INDEX IF NOT EXISTS idx_kandidaten_mag
+    ON kandidaten (COALESCE(mag_r, mag_g, mag_i));
 """
 
 # Spalten, die bei aelteren Datenbanken per ALTER TABLE nachgezogen werden
@@ -89,6 +100,9 @@ MIGRATION_SPALTEN = {
         "allwise_geprueft": "INTEGER NOT NULL DEFAULT 0",
         "twomass_geprueft": "INTEGER NOT NULL DEFAULT 0",
         "sdss_geprueft": "INTEGER NOT NULL DEFAULT 0",
+        "catwise_geprueft": "INTEGER NOT NULL DEFAULT 0",
+        "vlass_geprueft": "INTEGER NOT NULL DEFAULT 0",
+        "erosita_geprueft": "INTEGER NOT NULL DEFAULT 0",
         "grund": "TEXT NOT NULL DEFAULT ''",
         "farb_gr": "REAL",
         "farb_ri": "REAL",
@@ -99,6 +113,12 @@ MIGRATION_SPALTEN = {
         "letzte_sichtung": "TEXT NOT NULL DEFAULT ''",
         "mensch_status": "TEXT NOT NULL DEFAULT 'offen'",
         "notiz": "TEXT NOT NULL DEFAULT ''",
+        "online_info": "TEXT",
+        "online_info_abgerufen": "TEXT",
+        "pm_ra": "REAL",
+        "pm_dec": "REAL",
+        "tns_geprueft": "INTEGER NOT NULL DEFAULT 0",
+        "tns_name": "TEXT NOT NULL DEFAULT ''",
     },
 }
 
@@ -174,6 +194,7 @@ class Datenbank:
         eintraege: Tupel (obj_id, ra, dec, mag_g, mag_r, mag_i, erweitert,
                           pixel_id, simbad_ok, gaia_ok, ned_ok,
                           allwise_ok, twomass_ok, sdss_ok,
+                          catwise_ok, vlass_ok, erosita_ok,
                           grund, farb_gr, farb_ri)
         Liefert (neu_eingefuegt, bestehende_aktualisiert).
         """
@@ -192,8 +213,9 @@ class Datenbank:
                    (obj_id, ra, dec, mag_g, mag_r, mag_i, erweitert, pixel_id,
                     simbad_geprueft, gaia_geprueft, ned_geprueft,
                     allwise_geprueft, twomass_geprueft, sdss_geprueft,
+                    catwise_geprueft, vlass_geprueft, erosita_geprueft,
                     grund, farb_gr, farb_ri)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 neue)
         if bestehende:
             self.conn.executemany(
@@ -244,7 +266,8 @@ class Datenbank:
     def kandidat_pruefung_aktualisieren(self, kandidat_id: int, **flags):
         """Setzt z. B. simbad_geprueft=1 nach einer spaeteren Nachpruefung."""
         erlaubt = {"simbad_geprueft", "gaia_geprueft", "ned_geprueft",
-                   "allwise_geprueft", "twomass_geprueft", "sdss_geprueft"}
+                   "allwise_geprueft", "twomass_geprueft", "sdss_geprueft",
+                   "catwise_geprueft", "vlass_geprueft", "erosita_geprueft"}
         sets = ", ".join(f"{k} = ?" for k in flags if k in erlaubt)
         werte = [int(v) for k, v in flags.items() if k in erlaubt]
         if not sets:
@@ -283,6 +306,25 @@ class Datenbank:
             (std, kandidat_id))
         self.conn.commit()
 
+    def online_info_setzen(self, kandidat_id: int, info: str,
+                           pm_ra: float | None = None, pm_dec: float | None = None):
+        """Speichert die Online-Info (SIMBAD/NED/Gaia) und optional Eigenbewegung."""
+        self.conn.execute(
+            """UPDATE kandidaten SET online_info = ?,
+                   online_info_abgerufen = datetime('now'),
+                   pm_ra = COALESCE(?, pm_ra),
+                   pm_dec = COALESCE(?, pm_dec)
+               WHERE id = ?""",
+            (info, pm_ra, pm_dec, kandidat_id))
+        self.conn.commit()
+
+    def tns_setzen(self, kandidat_id: int, name: str):
+        """Speichert das TNS-Ergebnis (Name leer = kein Treffer)."""
+        self.conn.execute(
+            "UPDATE kandidaten SET tns_geprueft = 1, tns_name = ? WHERE id = ?",
+            (name, kandidat_id))
+        self.conn.commit()
+
     # --- Abfragen fuer GUI/Reports ----------------------------------------
 
     def kandidaten_fuer_liste(self, nur_ausgedehnt: bool = False,
@@ -293,8 +335,11 @@ class Datenbank:
         sql = """SELECT id, obj_id, ra, dec, mag_g, mag_r, mag_i, erweitert,
                         pixel_id, simbad_geprueft, gaia_geprueft, ned_geprueft,
                         allwise_geprueft, twomass_geprueft, sdss_geprueft,
+                        catwise_geprueft, vlass_geprueft, erosita_geprueft,
                         grund, farb_gr, farb_ri, variabel, var_std, sichtungen,
-                        mensch_status, notiz, cutout_pfad
+                        mensch_status, notiz, cutout_pfad,
+                        online_info, online_info_abgerufen, pm_ra, pm_dec,
+                        tns_geprueft, tns_name
                  FROM kandidaten WHERE verworfen = 0"""
         params: list = []
         if nur_ausgedehnt:
@@ -321,7 +366,9 @@ class Datenbank:
         """Kandidaten, bei denen der Abgleich mit `katalog` noch offen ist."""
         spalte = {"simbad": "simbad_geprueft", "gaia": "gaia_geprueft",
                   "ned": "ned_geprueft", "allwise": "allwise_geprueft",
-                  "twomass": "twomass_geprueft", "sdss": "sdss_geprueft"}[katalog]
+                  "twomass": "twomass_geprueft", "sdss": "sdss_geprueft",
+                  "catwise": "catwise_geprueft", "vlass": "vlass_geprueft",
+                  "erosita": "erosita_geprueft"}[katalog]
         cur = self.conn.execute(
             f"""SELECT * FROM kandidaten
                 WHERE verworfen = 0 AND {spalte} = 0

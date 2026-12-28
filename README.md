@@ -9,6 +9,25 @@ und **NED** abgleicht. Alles, was in keinem erreichbaren Referenzkatalog steht,
 wird als Kandidat in einer lokalen SQLite-Datenbank gespeichert – inklusive
 Vorschaubildern (Cutouts) für die visuelle Prüfung.
 
+**Version 0.3.0** – große Feature-Erweiterung:
+
+- **Online-Info pro Kandidat:** SIMBAD/NED/Gaia-Abfrage auf Knopfdruck (Objekttyp,
+  Namen, Klassifikation, Eigenbewegung, Distanz), Ergebnis wird in der DB gecacht
+- **Browser-Links:** SIMBAD, NED, Legacy Surveys und Aladin Lite (Online-Web-App)
+  direkt aus der Detailansicht; **TNS-Check** (Transient Name Server)
+- **Plots:** Lichtkurven der PS1-Epochen, Farb-Farb-Diagramm (g−r vs. r−i),
+  SDSS-Spektren – jeweils als PNG exportierbar
+- **Neue Bonus-Kataloge:** CatWISE2020, VLASS (Radio), eROSITA DR1 (Röntgen, via
+  HEASARC-TAP; DR1 deckt nur die westliche galaktische Hemisphäre ab)
+- **Update-Check** via GitHub-Releases (manuell + automatisch beim Start)
+- **Backup & Restore:** automatische DB-Backups beim Start (mit Rotation),
+  manueller Backup-Button, DB-Wiederherstellung im Programm
+- **Live-Log im Dashboard** (Terminal-Ansicht aller Aufgaben)
+- **Export** der kompletten Kandidatenliste als CSV, HTML oder XML (36 Spalten)
+- **Batch-Review** (Mehrfachauswahl) und **Config-Editor** zur Laufzeit
+- **Kandidatenflut weiter eingedämmt:** Farb-Promotion nur noch für Objekte
+  heller als `farbe_promotion_max_mag` (Default 21 mag)
+
 **Version 0.2.0** – die Kandidatenflut wird gezielt eingedämmt:
 
 - **Katalog-Vollständigkeitsgrenzen:** Das Fehlen in Gaia/SIMBAD/NED zählt nur
@@ -86,13 +105,16 @@ py spica_gui.py          # oder: py run_spica.py gui
 
 Die GUI (customtkinter, Dark Mode) bietet vier Bereiche:
 
-- **Dashboard** – Datenbank-Statistik, Report-Erzeugung, SIMBAD-Nachprüfung
+- **Dashboard** – Datenbank-Statistik, Report-Erzeugung, SIMBAD-Nachprüfung,
+  Update-Check, Backup/Restore, **Live-Log** aller Aufgaben
 - **Scan** – Crawler mit Start-Kachel/Anzahl/nside/**Worker-Zahl** starten und
   stoppen, Live-Log (zusätzlich rotierende Logdatei `data/spica.log`)
 - **Kandidaten** – filterbare Liste (nur ausgedehnte, nur variable, max. Mag,
   Review-Status, Limit) mit Detailansicht, **Review-Workflow** (Status
-  offen/interessant/verworfen, Notizfeld), **Variabilitäts-Prüfung** auf
-  Knopfdruck und Cutout-Download
+  offen/interessant/verworfen, Notizfeld, Batch-Aktionen), **Variabilitäts-Prüfung**
+  und Lichtkurven-Plot, Cutout-Download, **Online-Info** (SIMBAD/NED/Gaia),
+  **TNS-Check**, Browser-Links (SIMBAD/NED/Legacy/Aladin), SDSS-Spektrum,
+  **Export als CSV/HTML/XML** und Farb-Farb-Diagramm
 - **Info** – Über SPICA, Version, Ersteller
 
 ### Kommandozeile
@@ -180,7 +202,7 @@ astropy-Hook an `pytest.importorskip`).
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
-Ergebnis: `installer\SPICA-Setup-0.2.0.exe` – installiert das komplette
+Ergebnis: `installer\SPICA-Setup-0.3.0.exe` – installiert das komplette
 Onedir-Paket, legt Startmenü-/Desktop-Verknüpfungen an und zeigt die GPL-Lizenz
 vor der Installation an. Die Datenbank `data\spica.db` wird beim ersten Start
 neben der EXE angelegt.
@@ -197,8 +219,11 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `match_radius_arcsec` | 3.0 | Match-Radius gegen Referenzkataloge |
 | `katalog_limits` | gaia 21 / simbad 20 / ned 20 | Vollständigkeitsgrenzen: fehlende Treffer darunter zählen nicht als Lücke |
 | `nutze_allwise` / `nutze_twomass` / `nutze_sdss` | True | Bonus-Kataloge: Treffer verwirft Kandidaten sofort |
+| `nutze_catwise` / `nutze_vlass` | False | CatWISE2020 / VLASS: per Default aus (Endpunkte im Test zu langsam/nicht erreichbar), aktivierbar |
+| `nutze_erosita` | True | eROSITA DR1 via HEASARC-TAP (nur westliche galaktische Hemisphäre) |
 | `extended_schwelle` | 0.05 | Basis-Schwelle PSF−Kron für „ausgedehnt“ (fehlerbewusst angehoben) |
 | `farbe_aktiv` + `farbe_gr_*` / `farbe_ri_*` | True, −0.5…2.5 / −0.5…2.0 | Stellares Farbfenster (g−r, r−i) |
+| `farbe_promotion_max_mag` | 21.0 | Farb-Promotion zum Kandidaten nur heller als diese Grenze (None = aus) |
 | `konflikt_aktiv` | True | Gaia-„Stern“ vs. PS1-„ausgedehnt“ als Konflikt-Flag |
 | `variabilitaet_schwelle_mag` / `variabilitaet_min_epochen` | 0.3 / 5 | Variabilitäts-Kriterien (PS1-Epochen) |
 | `worker_anzahl` | 4 | Parallele Kachel-Worker (1 = seriell) |
@@ -206,6 +231,9 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `max_cutouts_pro_lauf` | 0 | Cutouts pro Kachel während des Scans (0 = aus; Bilder auf Abruf via `cutouts`) |
 | `pause_sekunden` | 3.0 | Pause zwischen Kacheln (Server schonen) |
 | `simbad_server` | CDS, Harvard, IDIA | Mirror-Reihenfolge für SIMBAD |
+| `update_check_aktiv` | True | Beim Start automatisch nach neuen Versionen suchen (GitHub) |
+| `backup_bei_start` / `backup_max_anzahl` | True / 10 | Automatisches DB-Backup beim Start mit Rotation |
+| `backup_ordner` | data/backups | Ablageort der DB-Backups |
 
 ## Projektstruktur
 
@@ -229,14 +257,21 @@ spica/
   tapmatch.py           TAP-Upload-Abgleich (fuer SIMBAD vorbereitet)
   cutouts.py            PS1-Cutout-Download
   report.py             HTML/CSV-Reports
+  exporter.py           Kandidaten-Export als CSV/HTML/XML (36 Spalten)
+  onlineinfo.py         SIMBAD/NED/Gaia-Einzelabfrage + Browser-Links
+  tns.py                Transient-Name-Server-Check
+  aladin.py             Aladin-Lite-Online-URL (verifizierte Parameter)
+  update.py             Update-Check via GitHub-Releases
+  backup.py             DB-Backup/Rotate/Restore
   gui.py                Grafische Oberflaeche (customtkinter)
   catalogs/
     panstarrs.py        PS1 via MAST (Mean + Detection-Tabellen)
     simbad.py           SIMBAD mit Mirror-Failover
     gaia.py             Gaia DR3 (ESA TAP) inkl. Klassifikation
     ned.py              NED via TAP (ADQL)
-    irsa.py             AllWISE / 2MASS via IRSA
-    sdss.py             SDSS via astroquery
+    irsa.py             AllWISE / 2MASS / CatWISE via IRSA
+    sdss.py             SDSS via astroquery (inkl. Spektrum-Abruf)
+    tap_catalogs.py     VLASS / eROSITA via TAP (pyvo)
     common.py           Spalten-Konvertierungshelfer
 assets/
   spica_icon.svg        Vektor-Icon (Master)

@@ -63,6 +63,18 @@ class SpicaConfig:
     nutze_allwise: bool = True
     nutze_twomass: bool = True
     nutze_sdss: bool = True
+    # CatWISE: Tabellenname catwise_2020 ist korrigiert und verifiziert,
+    # aber Kegelsuchen auf der 1,9-Mrd.-Zeilen-Tabelle dauerten im Test
+    # >280 s (IRSA) bzw. scheiterten (Data Lab: Connection-Pool voll).
+    # Deshalb per Default aus; aktivieren, wenn IRSA wieder performant ist.
+    nutze_catwise: bool = False
+    # VLASS via CIRADA (cirada.ca) war aus dem Zielnetz nicht erreichbar
+    # (ConnectTimeout, ~70 s pro Versuch). Deshalb per Default aus;
+    # aktivieren, sobald cirada.ca erreichbar ist.
+    nutze_vlass: bool = False
+    # eROSITA via HEASARC TAP (erass1main) verifiziert erreichbar.
+    # Achtung: deckt nur die westliche galaktische Hemisphaere ab (DR1).
+    nutze_erosita: bool = True
 
     # --- Farb-Cuts (stellare Lokkus in g-r gegen r-i) ---
     farbe_aktiv: bool = True
@@ -71,6 +83,11 @@ class SpicaConfig:
     farbe_ri_min: float = -0.5
     farbe_ri_max: float = 2.0
     # Objekte ausserhalb des Fensters erhalten das Flag "farbe_auffaellig".
+    # WICHTIG (Kandidatenflut): Die Promotion zum Kandidaten erfolgt nur
+    # fuer Objekte HELLER als diese Grenze. Schwächere Objekte haben zu
+    # rauschempfindliche Farben (streuen zufaellig aus dem Fenster) und
+    # wuerden sonst massenhaft promoviert. None = kein Limit.
+    farbe_promotion_max_mag: float | None = 21.0
 
     # --- Gaia-Klassifikationskonflikt ---
     # Gaia sagt "Stern" (hohe Wahrscheinlichkeit), PS1-Morphologie sagt
@@ -119,12 +136,20 @@ class SpicaConfig:
     simbad_probe_timeout_sekunden: float = 15.0
     simbad_wiederholung_sekunden: float = 1800.0  # nach Totalausfall erst spaeter erneut pruefen
 
+    # --- Update & Backup ---
+    update_check_aktiv: bool = True  # beim Start nach Updates suchen
+    update_check_intervall_tage: int = 7  # Mindestabstand zwischen Checks
+    backup_ordner: str = "data/backups"
+    backup_bei_start: bool = True  # automatisches Backup beim GUI-Start
+    backup_max_anzahl: int = 10  # maximale Anzahl aufbewahrter Backups
+
     def __post_init__(self):
         """Bei gebundelter EXE (PyInstaller) relative Pfade auf das
         EXE-Verzeichnis aufloesen, damit data/ neben der EXE landet."""
         if getattr(sys, "frozen", False):
             basis = Path(sys.executable).resolve().parent
-            for attr in ("datenbank_pfad", "cutout_ordner", "report_ordner", "log_datei"):
+            for attr in ("datenbank_pfad", "cutout_ordner", "report_ordner",
+                         "log_datei", "backup_ordner"):
                 p = Path(getattr(self, attr))
                 if not p.is_absolute():
                     setattr(self, attr, str(basis / p))

@@ -74,3 +74,63 @@ class SdssKatalog:
     @staticmethod
     def skycoord(tabelle: Table) -> SkyCoord:
         return skycoord_aus_spalten(tabelle, "ra", "dec")
+
+    def spektrum_abfragen(self, coord: SkyCoord,
+                          suchradius_arcsec: float = 3.0) -> tuple | None:
+        """Laedt das SDSS-Spektrum next zur Position.
+
+        Liefert (wellenlaenge, flux, modell) als numpy-Arrays oder None,
+        wenn kein Spektrum verfuegbar ist.
+        """
+        cfg = self.config
+
+        @retry(
+            stop=stop_after_attempt(cfg.retry_versuche),
+            wait=wait_exponential(multiplier=2, min=cfg.retry_min_sekunden,
+                                   max=cfg.retry_max_sekunden),
+            reraise=True,
+        )
+        def _query():
+            # Erst photometrischen Treffer finden, dann Spektrum laden
+            tab = SDSS.query_region(
+                coord, radius=suchradius_arcsec * u.arcsec,
+                spectro=True, timeout=cfg.http_timeout_sekunden)
+            if tab is None or len(tab) == 0:
+                return None
+            # Nächstes Objekt mit Spektrum
+            ref = SdssKatalog.skycoord(tab)
+            idx, abstand, _ = coord.match_to_catalog_sky(ref)
+            if abstand.to_value(u.arcsec) > suchradius_arcsec:
+                return None
+            row = tab[idx]
+            spec = SDSS.get_spectra(matches=tab[idx:idx + 1],
+                                    timeout=cfg.http_timeout_sekunden)
+            if spec is None or len(spec) == 0:
+                return None
+            return spec[0]
+
+        try:
+            hdul = _query()
+        except Exception as e:
+            log.warning("SDSS-Spektrum-Abfrage fehlgeschlagen: %s", e)
+            return None
+
+        if hdul is None:
+            return None
+
+        try:
+            import numpy as np
+            data = hdul[1].data
+            # SDSS-Spektrum: wellenlaenge = 10**(COEFF0 + COEFF1 * pixel)
+            coeff0 = hdul[1].header.get("COEFF0", 0)
+            coeff1 = hdul[1].header.get("COEFF1", 1)
+            pixel = np.arange(len(data["flux"]))
+            wellenlaenge = 10 ** (coeff0 + coeff1 * pixel)
+            flux = np.array(data["flux"], dtype=float)
+            modell = (np.array(data["model"], dtype=float)
+                      if "model" in data.columns else None)
+            hdul.close()
+            return wellenlaenge, flux, modell
+        except Exception as e:
+            log.warning("SDSS-Spektrum-Parsing fehlgeschlagen: %s", e)
+            return None

@@ -87,3 +87,12 @@ class AllWiseKatalog(IrsaKatalog):
 
 class TwoMassKatalog(IrsaKatalog):
     katalog_name = "fp_psc"
+
+
+class CatWiseKatalog(IrsaKatalog):
+    """CatWISE2020: WISE-basierter IR-Katalog mit Eigenbewegungen.
+
+    Deckt den gesamten Himmel ab und enthaelt schwächere Quellen als AllWISE.
+    Tabellenname an IRSA-TAP verifiziert: catwise_2020 (Spalten ra/dec).
+    """
+    katalog_name = "catwise_2020"

@@ -101,8 +101,12 @@ class PanstarrsKatalog:
                 columns=DETECTION_SPALTEN)
             if t is None or len(t) == 0:
                 return None
-            maske = [str(o) == str(obj_id) for o in t["objID"]]
-            return t[maske] if any(maske) else None
+            try:
+                ziel_id = int(obj_id)
+                maske = t["objID"].astype(np.int64) == ziel_id
+            except (ValueError, TypeError):
+                maske = np.array([str(o) == str(obj_id) for o in t["objID"]])
+            return t[maske] if maske.any() else None
 
         return _query()
 
