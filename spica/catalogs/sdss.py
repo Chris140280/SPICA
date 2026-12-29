@@ -38,6 +38,7 @@ log = logging.getLogger("spica")
 
 
 class SdssKatalog:
+    host = "skyserver.sdss.org"  # fuer pro-Host-Rate-Limiting
     def __init__(self, config: SpicaConfig):
         self.config = config
 

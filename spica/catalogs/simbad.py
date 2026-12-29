@@ -50,6 +50,11 @@ class SimbadKatalog:
         self._client: Simbad | None = None
         self._naechster_versuch: float = 0.0  # UNIX-Zeit; bis dahin nicht erneut pruefen
 
+    @property
+    def host(self) -> str:
+        """Aktiver SIMBAD-Mirror (fuer pro-Host-Rate-Limiting)."""
+        return self.aktiver_server or self.config.simbad_server[0]
+
     # --- Verfuegbarkeit ---------------------------------------------------
 
     def _server_antwortet(self, server: str) -> bool:

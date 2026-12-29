@@ -220,9 +220,11 @@ class SpicaApp(ctk.CTk):
         self.stats_labels = {}
         for i, schluessel in enumerate([
                 "kacheln_gesamt", "kacheln_fertig", "kacheln_fehler",
-                "kacheln_ausserhalb", "kandidaten_aktiv", "kandidaten_interessant",
+                "kacheln_ausserhalb", "kacheln_uebersprungen",
+                "kandidaten_aktiv", "kandidaten_interessant",
                 "kandidaten_variabel", "kandidaten_verworfen",
-                "kandidaten_mit_cutout", "simbad_nachpruefung_offen"]):
+                "kandidaten_mit_cutout", "simbad_nachpruefung_offen",
+                "skybot_nachpruefung_offen", "kandidaten_aktiv_alerts"]):
             ctk.CTkLabel(self.stats_frame, text=schluessel.replace("_", " "),
                          anchor="w").grid(row=i, column=0, sticky="w",
                                             padx=16, pady=4)

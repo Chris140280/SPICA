@@ -1,8 +1,8 @@
-# VSVersionInfo fuer PyInstaller --version-file (SPICA 0.3.0)
+# VSVersionInfo fuer PyInstaller --version-file (SPICA 0.4.0)
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(0, 3, 0, 0),
-    prodvers=(0, 3, 0, 0),
+    filevers=(0, 4, 0, 0),
+    prodvers=(0, 4, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         u'040704B0',
         [StringStruct(u'CompanyName', u'CHFDev - Christian Franke'),
         StringStruct(u'FileDescription', u'SPICA - Survey Pipeline for Identifying Celestial Anomalies'),
-        StringStruct(u'FileVersion', u'0.3.0.0'),
+        StringStruct(u'FileVersion', u'0.4.0.0'),
         StringStruct(u'InternalName', u'SPICA'),
         StringStruct(u'LegalCopyright', u'Copyright (C) 2026 CHFDev - Christian Franke. GNU GPL v3'),
         StringStruct(u'OriginalFilename', u'SPICA.exe'),
         StringStruct(u'ProductName', u'SPICA'),
-        StringStruct(u'ProductVersion', u'0.3.0.0')])
+        StringStruct(u'ProductVersion', u'0.4.0.0')])
       ]),
     VarFileInfo([VarStruct(u'Translation', [1031, 1200])])
   ]

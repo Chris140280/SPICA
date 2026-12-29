@@ -69,6 +69,12 @@ class TapBonusKatalog:
         self._tap = None
 
     @property
+    def host(self) -> str:
+        """Hostname der TAP-URL (fuer pro-Host-Rate-Limiting)."""
+        from urllib.parse import urlparse
+        return urlparse(self.tap_url).hostname or ""
+
+    @property
     def tap(self):
         if self._tap is None:
             self._tap = pyvo.dal.TAPService(self.tap_url)

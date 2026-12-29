@@ -41,3 +41,34 @@ class RateLimiter:
             if warten > 0:
                 time.sleep(warten)
             self._letzte_anfrage = time.monotonic()
+
+
+class RateLimiterPool:
+    """Pro-Host-Ratenbegrenzer (thread-sicher).
+
+    Jeder Zielhost bekommt einen eigenen RateLimiter - Anfragen an
+    verschiedene Archive duerfen parallel laufen, Anfragen an denselben
+    Host werden serialisiert. Das ermoeglicht parallele Katalog-Abfragen
+    pro Kachel, ohne die Archive zu fluten.
+    """
+
+    def __init__(self, intervall_sekunden: float):
+        self.intervall = max(0.0, intervall_sekunden)
+        self._limiters: dict[str, RateLimiter] = {}
+        self._lock = threading.Lock()
+
+    def warte_fuer(self, host: str):
+        """Blockiert, bis der naechste Slot fuer `host` frei ist."""
+        with self._lock:
+            limiter = self._limiters.get(host)
+            if limiter is None:
+                limiter = self._limiters[host] = RateLimiter(self.intervall)
+        limiter.warte()
+
+    def warte(self):
+        """Fallback ohne Host-Angabe: globaler Slot ueber alle Hosts."""
+        with self._lock:
+            limiter = self._limiters.get("*")
+            if limiter is None:
+                limiter = self._limiters["*"] = RateLimiter(self.intervall)
+        limiter.warte()

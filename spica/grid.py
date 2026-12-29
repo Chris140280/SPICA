@@ -46,3 +46,11 @@ class HimmelsRaster:
     def im_panstarrs_fussabdruck(self, coord: SkyCoord, dec_min: float) -> bool:
         """Pan-STARRS (PS1) deckt nur Deklination > -30 Grad ab."""
         return bool(coord.dec.deg >= dec_min)
+
+    def unter_galaktischer_grenze(self, coord: SkyCoord, min_lat: float) -> bool:
+        """True, wenn |b| unter `min_lat` liegt (Milchstrassen-Ebene).
+
+        In der galaktischen Ebene explodiert die Sternendichte (Crowding,
+        Blending, Gaia ROW_LIMIT); solche Kacheln koennen per Config
+        uebersprungen werden."""
+        return bool(abs(coord.galactic.b.deg) < min_lat)

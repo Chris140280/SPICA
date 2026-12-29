@@ -40,6 +40,8 @@ log = logging.getLogger("spica")
 
 
 class NedKatalog:
+    host = "ned.ipac.caltech.edu"  # fuer pro-Host-Rate-Limiting
+
     def __init__(self, config: SpicaConfig):
         self.config = config
         self.tap = pyvo.dal.TAPService(NED_TAP_URL)

@@ -136,6 +136,17 @@ py run_spica.py scan --start 0
 py run_spica.py verify --katalog simbad --limit 500
 # auch moeglich: gaia, ned, allwise, twomass, sdss
 
+# Kandidaten gegen SkyBoT pruefen (bekannte Asteroiden/Kometen zu den
+# PS1-Beobachtungsepochen - filtert bewegte Sonnensystem-Objekte heraus)
+py run_spica.py skybot --limit 500
+
+# Kandidaten gegen ZTF Alert-Streams pruefen (ALeRCE/Fink, experimentell;
+# erfordert nutze_alertstreams=True in der Config)
+py run_spica.py aktivitaet --limit 500
+
+# Lokalen Tycho-2-Katalog fuer den Offline-Vorfilter nachladen (einmalig)
+py run_spica.py tycho --download
+
 # Vorschaubilder nur auf Abruf: fuer die 20 hellsten Kandidaten overall
 py run_spica.py cutouts --limit 20
 
@@ -227,7 +238,16 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `konflikt_aktiv` | True | Gaia-„Stern“ vs. PS1-„ausgedehnt“ als Konflikt-Flag |
 | `variabilitaet_schwelle_mag` / `variabilitaet_min_epochen` | 0.3 / 5 | Variabilitäts-Kriterien (PS1-Epochen) |
 | `worker_anzahl` | 4 | Parallele Kachel-Worker (1 = seriell) |
-| `anfragen_intervall_sekunden` | 1.0 | Globaler Mindestabstand zwischen Netz-Anfragen |
+| `anfragen_intervall_sekunden` | 1.0 | Mindestabstand zwischen Anfragen an **denselben Host** (pro Host, verschiedene Archive parallel) |
+| `parallele_katalog_abfragen` | True | Referenzkataloge einer Kachel parallel abfragen |
+| `min_galactic_lat` | None | Kacheln mit \|b\| darunter überspringen (Milchstraße; None = aus) |
+| `eigenbewegung_korrektur` / `ps1_referenz_epoche` | True / 2014.0 | Gaia-Positionen mit pmra/pmdec auf die PS1-Epoche zurückrechnen (gegen Scheinkandidaten durch schnelle Wanderer) |
+| `heller_nachbar_aktiv` / `heller_nachbar_max_mag` / `heller_nachbar_radius_arcsec` | True / 10.0 / 45.0 | Artefakt-Flag „artefakt:heller_nachbar“ bei sehr hellen Nachbarsternen (Spikes/Ghosts) |
+| `gaia_tap_kegelsuche_aktiv` | True | Gaia-Abfrage spaltenreduziert via TAP (async); Fallback: astroquery |
+| `nutze_gaia_tap_upload` | False | PS1-Positionen per TAP-Upload joinen (anonyme Nutzer: 60-s-Limit, daher aus) |
+| `nutze_skybot` / `skybot_radius_arcsec` / `skybot_max_epochen` | True / 10.0 / 8 | SkyBoT-Nachprüfung der Kandidaten zu den PS1-Epochen (Beobachter F51) |
+| `nutze_tycho_lokal` / `tycho_pfad` | False / data/tycho2.csv | Lokaler Tycho-2-Katalog als Offline-Bonus-Referenz |
+| `nutze_alertstreams` / `alerce_aktiv` / `fink_aktiv` | False / True / True | ZTF Alert-Stream-Check (ALeRCE/Fink), experimentell |
 | `max_cutouts_pro_lauf` | 0 | Cutouts pro Kachel während des Scans (0 = aus; Bilder auf Abruf via `cutouts`) |
 | `pause_sekunden` | 3.0 | Pause zwischen Kacheln (Server schonen) |
 | `simbad_server` | CDS, Harvard, IDIA | Mirror-Reihenfolge für SIMBAD |
@@ -238,23 +258,24 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 ## Projektstruktur
 
 ```
-run_spica.py            Einstiegspunkt (CLI: scan / verify / cutouts / var / report / status / gui)
+run_spica.py            Einstiegspunkt (CLI: scan / verify / skybot / aktivitaet / tycho / cutouts / var / report / status / gui)
 spica_gui.py            GUI-Einstiegspunkt
 SPICA.spec              PyInstaller-Onedir-Build (GUI + CLI, Versionsinfo)
 version_info.txt        Versionsressource fuer die EXE
 installer.iss           Inno-Setup-Skript (Windows-Installer)
 conftest.py             pytest-Konfiguration (Projekt-Root)
-tests/                  pytest-Testsuite (41 Tests, ohne Netz-Zugriff)
+tests/                  pytest-Testsuite (ueber 100 Tests, ohne Netz-Zugriff)
 spica/
   config.py             Zentrale Konfiguration
   db.py                 SQLite-Schicht (WAL, Migration, Review, Statistik)
-  grid.py               HEALPix-Raster
-  crawler.py            Hauptschleife, Parallel-Scan, Verify, Variabilitaet
+  grid.py               HEALPix-Raster (inkl. galaktischer Breitenfilter)
+  crawler.py            Hauptschleife, Parallel-Scan, Verify, SkyBoT/Alerts, Variabilitaet
   crossmatch.py         Positionsabgleich mit Kataloglimits
   filters.py            Morphologie- und Farbfilter
   variability.py        Variabilitaetsanalyse (PS1-Detektionen)
-  ratelimit.py          Globaler, thread-sicherer Rate-Limiter
-  tapmatch.py           TAP-Upload-Abgleich (fuer SIMBAD vorbereitet)
+  ratelimit.py          Pro-Host-Rate-Limiter (thread-sicher)
+  tapmatch.py           TAP-Upload-Abgleich (SIMBAD vorbereitet, Gaia-Upload opt-in)
+  alertstreams.py       ZTF Alert-Stream-Broker (ALeRCE/Fink)
   cutouts.py            PS1-Cutout-Download
   report.py             HTML/CSV-Reports
   exporter.py           Kandidaten-Export als CSV/HTML/XML (36 Spalten)
@@ -267,11 +288,14 @@ spica/
   catalogs/
     panstarrs.py        PS1 via MAST (Mean + Detection-Tabellen)
     simbad.py           SIMBAD mit Mirror-Failover
-    gaia.py             Gaia DR3 (ESA TAP) inkl. Klassifikation
+    gaia.py             Gaia DR3: TAP-Kegelsuche (spaltenreduziert) + astroquery-Fallback,
+                        Eigenbewegungs-Propagation, Klassifikation
     ned.py              NED via TAP (ADQL)
     irsa.py             AllWISE / 2MASS / CatWISE via IRSA
     sdss.py             SDSS via astroquery (inkl. Spektrum-Abruf)
     tap_catalogs.py     VLASS / eROSITA via TAP (pyvo)
+    skybot.py           SkyBoT (IMCCE): Solar-System-Objekte zu Beobachtungsepochen
+    tycho.py            Lokaler Tycho-2-Katalog (HEALPix-Index, Offline-Vorfilter)
     common.py           Spalten-Konvertierungshelfer
 assets/
   spica_icon.svg        Vektor-Icon (Master)
@@ -297,4 +321,13 @@ data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
   laut STScI – SPICA lädt seriell mit Pause zwischen den Bildern).
 - **Gaia ROW_LIMIT:** Bei sehr sternreichen Feldern (Milchstraßenebene) kann
   das Ergebnislimit erreicht werden; solche Kacheln werden als `FEHLER`
-  markiert statt ungeprüfte Kandidaten zu speichern.
+  markiert statt ungeprüfte Kandidaten zu speichern. Die spaltenreduzierte
+  TAP-Abfrage kürzt anonyme Anfragen bei 50.000 Zeilen (erkannt und wie
+  ROW_LIMIT behandelt); mit `min_galactic_lat` lassen sich solche Felder
+  von vornherein überspringen.
+- **SkyBoT:** antwortet bei sehr kleinen Suchradien und bei Bursts
+  unzuverlässig (leere Ergebnisse) — die Nachprüfung läuft deshalb
+  rate-limited, Radius nicht unter ~10″ wählen.
+- **Alert-Streams (ALeRCE/Fink):** experimentell und per Default aus;
+  Broker-APIs sind bewegliche Ziele (Fink war im Test aus dem Zielnetz
+  nicht erreichbar).

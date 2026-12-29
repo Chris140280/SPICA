@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller-Spec fuer SPICA 0.3.0 (Onedir-Build).
+"""PyInstaller-Spec fuer SPICA 0.4.0 (Onedir-Build).
 
 Erzeugt dist/SPICA/ mit:
   SPICA.exe      - GUI (windowed)

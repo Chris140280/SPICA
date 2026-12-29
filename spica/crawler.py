@@ -44,12 +44,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import astropy.units as u
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import SkyCoord, concatenate
 
 from .config import SpicaConfig
 from .db import Datenbank
 from .grid import HimmelsRaster
-from .ratelimit import RateLimiter
+from .ratelimit import RateLimiter, RateLimiterPool
 from .catalogs.panstarrs import PanstarrsKatalog
 from .catalogs.simbad import SimbadKatalog
 from .catalogs.gaia import GaiaKatalog
@@ -57,28 +57,32 @@ from .catalogs.ned import NedKatalog
 from .catalogs.irsa import AllWiseKatalog, TwoMassKatalog, CatWiseKatalog
 from .catalogs.sdss import SdssKatalog
 from .catalogs.tap_catalogs import VlassKatalog, ErositaKatalog
+from .catalogs.skybot import SkybotKatalog, zeit_aus_obstime
+from .catalogs.tycho import TychoKatalog
 from .catalogs.common import spalte_als_floats
-from .crossmatch import analysiere_abgleich
+from .crossmatch import analysiere_abgleich, naechste_distanz_arcsec
 from .filters import erweiterungs_maske, farb_indizes, farb_auffaellig
 from .cutouts import CutoutDownloader
 from .variability import analysiere_objekt
-from .tapmatch import TapAbgleich
+from .tapmatch import TapAbgleich, GaiaTapUpload
+from .alertstreams import aktivitaet_pruefen
 
 log = logging.getLogger("spica")
 
 # Kachel-Statuswerte
 STATUS_FERTIG = "FERTIG"
 STATUS_AUSSERHALB = "AUSSERHALB"  # ausserhalb PS1-Fussabdruck
+STATUS_UEBERSPRUNGEN = "UEBERSPRUNGEN"  # z. B. galaktische Ebene (Config-Filter)
 STATUS_FEHLER = "FEHLER"          # technischer Fehler, wird wiederholt
 STATUS_REFERENZ_FEHLT = "REFERENZ_FEHLT"  # kein Limit-Katalog erreichbar
 
 
 class Crawler:
-    def __init__(self, config: SpicaConfig, rate_limiter: RateLimiter | None = None):
+    def __init__(self, config: SpicaConfig, rate_limiter: RateLimiter | RateLimiterPool | None = None):
         self.config = config
         self.db = Datenbank(config.datenbank_pfad)
         self.raster = HimmelsRaster(config.nside, config.suchradius_faktor)
-        self.rate_limiter = rate_limiter or RateLimiter(config.anfragen_intervall_sekunden)
+        self.rate_limiter = rate_limiter or RateLimiterPool(config.anfragen_intervall_sekunden)
         self.panstarrs = PanstarrsKatalog(config)
         self.simbad = SimbadKatalog(config)
         self.gaia = GaiaKatalog(config)
@@ -89,14 +93,102 @@ class Crawler:
         self.catwise = CatWiseKatalog(config)
         self.vlass = VlassKatalog(config)
         self.erosita = ErositaKatalog(config)
+        self.skybot = SkybotKatalog(config)
+        self.tycho = TychoKatalog(config)
+        self.gaia_tap = GaiaTapUpload(config)
         self.cutouts = CutoutDownloader(config)
+        # Circuit Breaker fuer den Gaia-TAP-Upload (Server schwankt stark)
+        self._gaia_upload_aktiv = True
+        self._gaia_upload_fehlschlaege = 0
 
     def _anfrage(self, fn, *args, **kwargs):
-        """Netz-Anfrage mit globalem Rate-Limit."""
-        self.rate_limiter.warte()
+        """Netz-Anfrage mit Rate-Limit (pro Host, wenn der Aufruf ein
+        Katalog-Client mit `host`-Attribut ist)."""
+        ziel = getattr(fn, "__self__", None)
+        host = getattr(ziel, "host", None)
+        if host and hasattr(self.rate_limiter, "warte_fuer"):
+            self.rate_limiter.warte_fuer(host)
+        else:
+            self.rate_limiter.warte()
         return fn(*args, **kwargs)
 
     # --- Eine Kachel bearbeiten ------------------------------------------
+
+    def _frage_referenzen(self, ps, coord, radius) -> dict:
+        """Fragt alle aktivierten Referenzkataloge einer Kachel ab.
+
+        Optional parallel (Config `parallele_katalog_abfragen`); das
+        pro-Host-Rate-Limit serialisiert Anfragen an denselben Host.
+        Gaia laeuft wahlweise als TAP-Upload der PS1-Positionen, Tycho-2
+        wird lokal ohne Netz abgefragt. Liefert dict name -> Roh-ergebnis.
+        """
+        cfg = self.config
+        jobs: list[tuple[str, object]] = [
+            ("simbad", lambda: self._anfrage(self.simbad.abfrage, coord, radius)),
+            ("gaia", lambda: self._gaia_abfrage(ps, coord, radius)),
+            ("ned", lambda: self._anfrage(
+                self.ned.abfrage, coord, radius * cfg.nied_radius_faktor)),
+        ]
+        if cfg.nutze_allwise:
+            jobs.append(("allwise", lambda: self._anfrage(
+                self.allwise.abfrage, coord, radius)))
+        if cfg.nutze_twomass:
+            jobs.append(("twomass", lambda: self._anfrage(
+                self.twomass.abfrage, coord, radius)))
+        if cfg.nutze_sdss:
+            jobs.append(("sdss", lambda: self._anfrage(
+                self.sdss.abfrage, coord, radius)))
+        if cfg.nutze_catwise:
+            jobs.append(("catwise", lambda: self._anfrage(
+                self.catwise.abfrage, coord, radius)))
+        if cfg.nutze_vlass:
+            jobs.append(("vlass", lambda: self._anfrage(
+                self.vlass.abfrage, coord, radius)))
+        if cfg.nutze_erosita:
+            jobs.append(("erosita", lambda: self._anfrage(
+                self.erosita.abfrage, coord, radius)))
+        if cfg.nutze_tycho_lokal:
+            # lokale Abfrage, kein Rate-Limit noetig
+            jobs.append(("tycho", lambda: self.tycho.abfrage(coord, radius)))
+
+        if cfg.parallele_katalog_abfragen and len(jobs) > 1:
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futures = {name: pool.submit(fn) for name, fn in jobs}
+                return {name: fut.result() for name, fut in futures.items()}
+        return {name: fn() for name, fn in jobs}
+
+    def _gaia_abfrage(self, ps, coord, radius):
+        """Gaia-Referenz fuer eine Kachel. Liefert (tabelle, ok, abgeschnitten).
+
+        Kette: (1) optional TAP-Upload der PS1-Positionen (Default aus,
+        siehe Config), (2) spaltenreduzierte TAP-Kegelsuche (Standard),
+        (3) klassische astroquery-Kegelsuche. Nach mehreren Upload-
+        Fehlschlaegen wird der Upload fuer die Rest-Sitzung deaktiviert
+        (Circuit Breaker)."""
+        cfg = self.config
+        if cfg.nutze_gaia_tap_upload and self._gaia_upload_aktiv:
+            try:
+                ra_werte = spalte_als_floats(ps["raMean"])
+                dec_werte = spalte_als_floats(ps["decMean"])
+                tab = self._anfrage(self.gaia_tap.abfrage, ra_werte, dec_werte)
+                self._gaia_upload_fehlschlaege = 0
+                return (tab if tab is not None and len(tab) > 0 else None), True, False
+            except Exception as e:
+                self._gaia_upload_fehlschlaege += 1
+                log.info("Gaia-TAP-Upload fehlgeschlagen (%s) - Fallback.",
+                         str(e)[:120])
+                if self._gaia_upload_fehlschlaege >= 3:
+                    self._gaia_upload_aktiv = False
+                    log.warning("Gaia-TAP-Upload nach 3 Fehlschlaegen fuer die "
+                                "Rest-Sitzung deaktiviert.")
+        if cfg.gaia_tap_kegelsuche_aktiv:
+            tab, ok, abgeschnitten = self._anfrage(
+                self.gaia.abfrage_tap, coord, radius)
+            if ok:
+                return tab, ok, abgeschnitten
+            log.info("Gaia-TAP-Kegelsuche fehlgeschlagen - "
+                     "Fallback auf astroquery-Kegelsuche.")
+        return self._anfrage(self.gaia.abfrage, coord, radius)
 
     def bearbeite_kachel(self, pixel_id: int) -> str:
         cfg = self.config
@@ -107,6 +199,13 @@ class Crawler:
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_AUSSERHALB,
                                     f"dec={coord.dec.deg:.2f} < {cfg.dec_min_panstarrs}")
             return STATUS_AUSSERHALB
+
+        if (cfg.min_galactic_lat is not None
+                and self.raster.unter_galaktischer_grenze(coord, cfg.min_galactic_lat)):
+            self.db.markiere_kachel(
+                pixel_id, cfg.nside, STATUS_UEBERSPRUNGEN,
+                f"|b|={abs(coord.galactic.b.deg):.2f} < {cfg.min_galactic_lat}")
+            return STATUS_UEBERSPRUNGEN
 
         log.info("Kachel %d (RA %.2f, DEC %.2f)", pixel_id, coord.ra.deg, coord.dec.deg)
 
@@ -129,26 +228,19 @@ class Crawler:
             return STATUS_FERTIG
 
         # 2. Referenzkataloge (Limit-Kataloge + Bonus-Kataloge)
-        simbad_tab, simbad_ok = self._anfrage(self.simbad.abfrage, coord, radius)
-        gaia_tab, gaia_ok, gaia_abgeschnitten = self._anfrage(self.gaia.abfrage, coord, radius)
-        ned_tab, ned_ok = self._anfrage(self.ned.abfrage, coord, radius * cfg.nied_radius_faktor)
-
-        allwise_tab = twomass_tab = sdss_tab = None
-        catwise_tab = vlass_tab = erosita_tab = None
-        allwise_ok = twomass_ok = sdss_ok = False
-        catwise_ok = vlass_ok = erosita_ok = False
-        if cfg.nutze_allwise:
-            allwise_tab, allwise_ok = self._anfrage(self.allwise.abfrage, coord, radius)
-        if cfg.nutze_twomass:
-            twomass_tab, twomass_ok = self._anfrage(self.twomass.abfrage, coord, radius)
-        if cfg.nutze_sdss:
-            sdss_tab, sdss_ok = self._anfrage(self.sdss.abfrage, coord, radius)
-        if cfg.nutze_catwise:
-            catwise_tab, catwise_ok = self._anfrage(self.catwise.abfrage, coord, radius)
-        if cfg.nutze_vlass:
-            vlass_tab, vlass_ok = self._anfrage(self.vlass.abfrage, coord, radius)
-        if cfg.nutze_erosita:
-            erosita_tab, erosita_ok = self._anfrage(self.erosita.abfrage, coord, radius)
+        #    Optional parallel pro Kachel; das pro-Host-Rate-Limit
+        #    serialisiert Anfragen an denselben Archiv-Host.
+        ref = self._frage_referenzen(ps, coord, radius)
+        simbad_tab, simbad_ok = ref["simbad"]
+        gaia_tab, gaia_ok, gaia_abgeschnitten = ref["gaia"]
+        ned_tab, ned_ok = ref["ned"]
+        allwise_tab, allwise_ok = ref.get("allwise", (None, False))
+        twomass_tab, twomass_ok = ref.get("twomass", (None, False))
+        sdss_tab, sdss_ok = ref.get("sdss", (None, False))
+        catwise_tab, catwise_ok = ref.get("catwise", (None, False))
+        vlass_tab, vlass_ok = ref.get("vlass", (None, False))
+        erosita_tab, erosita_ok = ref.get("erosita", (None, False))
+        tycho_tab, tycho_ok = ref.get("tycho", (None, False))
 
         if gaia_abgeschnitten:
             log.warning("Kachel %d: Gaia-Ergebnis am ROW_LIMIT (%d) - Kachel uebersprungen.",
@@ -167,13 +259,21 @@ class Crawler:
         quellen = self.panstarrs.skycoord(ps)
         best_mag = self.panstarrs.beste_psf_mag(ps)
 
+        # Gaia-Koordinaten einmal bauen: optional mit Eigenbewegung auf die
+        # PS1-Epoche propagiert (verhindert Scheinkandidaten durch schnelle
+        # Wanderer). Wird fuer Limit-Abgleich, Konflikt- und Artefakt-Check
+        # gleichermassen verwendet.
+        gaia_coords = None
+        if gaia_ok and gaia_tab is not None and len(gaia_tab) > 0:
+            gaia_coords = self.gaia.skycoord_fuer_abgleich(gaia_tab, cfg)
+
         referenzen_mit_limit = {}
         if simbad_ok and simbad_tab is not None:
             referenzen_mit_limit["simbad"] = (
                 self.simbad.skycoord(simbad_tab), cfg.katalog_limits.get("simbad", 20.0))
-        if gaia_ok and gaia_tab is not None:
+        if gaia_coords is not None:
             referenzen_mit_limit["gaia"] = (
-                self.gaia.skycoord(gaia_tab), cfg.katalog_limits.get("gaia", 21.0))
+                gaia_coords, cfg.katalog_limits.get("gaia", 21.0))
         if ned_ok and ned_tab is not None:
             referenzen_mit_limit["ned"] = (
                 self.ned.skycoord(ned_tab), cfg.katalog_limits.get("ned", 20.0))
@@ -191,6 +291,9 @@ class Crawler:
             bonus_referenzen["vlass"] = self.vlass.skycoord(vlass_tab)
         if erosita_ok and erosita_tab is not None:
             bonus_referenzen["erosita"] = self.erosita.skycoord(erosita_tab)
+        if tycho_ok and tycho_tab is not None:
+            # lokaler Offline-Katalog: Treffer verwirft sofort, ganz ohne Netz
+            bonus_referenzen["tycho"] = self.tycho.skycoord(tycho_tab)
 
         abgleich = analysiere_abgleich(
             quellen, best_mag, referenzen_mit_limit, bonus_referenzen,
@@ -216,9 +319,8 @@ class Crawler:
         erweitert_alle = erweiterungs_maske(ps, cfg)
 
         # 6. Gaia-Klassifikationskonflikt: Gaia sagt Stern, PS1 sagt ausgedehnt
-        if (cfg.konflikt_aktiv and gaia_ok and gaia_tab is not None
-                and len(gaia_tab) > 0):
-            gaia_coords = self.gaia.skycoord(gaia_tab)
+        if (cfg.konflikt_aktiv and gaia_coords is not None
+                and len(gaia_coords) > 0):
             idx, abstand, _ = quellen.match_to_catalog_sky(gaia_coords)
             nah = abstand.to_value(u.arcsec) <= cfg.konflikt_suchradius_arcsec
             stern_wahr = self.gaia.klassifikation(gaia_tab, "stern")[idx]
@@ -229,6 +331,31 @@ class Crawler:
                 maske |= konflikt
                 for i in np.where(konflikt)[0]:
                     gruende[i] = (gruende[i] + "," if gruende[i] else "") + "konflikt:gaia_stern"
+
+        # 6b. Artefakt-Flag: sehr helle Nachbarsterne (Beugungsspikes/Ghosts
+        #     erzeugen in PS1 scheinbare Objekte). Nur ein Flag am Kandidaten,
+        #     kein hartes Verwerfen - echte Begleiter bleiben sichtbar.
+        if cfg.heller_nachbar_aktiv and maske.any():
+            helle_refs = []
+            if gaia_coords is not None and len(gaia_coords) > 0:
+                gmag = self.gaia.g_mag(gaia_tab)
+                hell = np.isfinite(gmag) & (gmag < cfg.heller_nachbar_max_mag)
+                if hell.any():
+                    helle_refs.append(gaia_coords[hell])
+            if tycho_ok and tycho_tab is not None and len(tycho_tab) > 0:
+                vmag = self.tycho.v_mag(tycho_tab)
+                hell = np.isfinite(vmag) & (vmag < cfg.heller_nachbar_max_mag)
+                if hell.any():
+                    helle_refs.append(self.tycho.skycoord(tycho_tab)[hell])
+            if helle_refs:
+                helle = (helle_refs[0] if len(helle_refs) == 1
+                         else concatenate(helle_refs))
+                kand_idx = np.where(maske)[0]
+                dist = naechste_distanz_arcsec(quellen[kand_idx], helle)
+                for j in np.where(dist <= cfg.heller_nachbar_radius_arcsec)[0]:
+                    i = kand_idx[j]
+                    gruende[i] = (gruende[i] + "," if gruende[i] else "") + \
+                        "artefakt:heller_nachbar"
 
         # 7. Kandidaten speichern (mit Sichtungszaehlung)
         kandidaten = ps[maske]
@@ -288,7 +415,8 @@ class Crawler:
     def _kachel_erledigt(self, pixel_id: int) -> bool:
         vorhanden = self.db.kachel_status(pixel_id, self.config.nside)
         return (vorhanden is not None
-                and vorhanden["status"] in (STATUS_FERTIG, STATUS_AUSSERHALB))
+                and vorhanden["status"] in (STATUS_FERTIG, STATUS_AUSSERHALB,
+                                            STATUS_UEBERSPRUNGEN))
 
     def scan(self, start: int = 0, anzahl: int | None = None, stop_event=None):
         """Serieller Scan (worker_anzahl=1)."""
@@ -320,7 +448,7 @@ class Crawler:
         log.info("Paralleler Scan: %d Kacheln auf %d Worker verteilt.",
                  len(kacheln), worker)
 
-        limiter = RateLimiter(cfg.anfragen_intervall_sekunden)
+        limiter = RateLimiterPool(cfg.anfragen_intervall_sekunden)
         local = threading.local()
         crawler_liste = []
         crawler_lock = threading.Lock()
@@ -468,6 +596,138 @@ class Crawler:
         if ergebnis.get("variabel"):
             self.db.variabel_setzen(kandidat_id, ergebnis["max_std"])
         return ergebnis
+
+    # --- SkyBoT-Nachpruefung (Solar-System-Objekte) -------------------------
+
+    def verify_skybot(self, limit: int = 500, stop_event=None):
+        """Prueft offene Kandidaten gegen SkyBoT (bekannte Asteroiden/Kometen).
+
+        Fuer jeden Kandidaten werden die PS1-Detektionsepochen geladen und
+        bis zu `skybot_max_epochen` repraesentative Epochen an den
+        jeweiligen Detektionspositionen gegen SkyBoT geprueft (Beobachter-
+        code F51 = Pan-STARRS1). Ein Treffer verwirft den Kandidaten.
+        """
+        cfg = self.config
+        if not cfg.nutze_skybot:
+            log.info("SkyBoT-Nachpruefung ist deaktiviert (nutze_skybot=False).")
+            return
+        offen = self.db.offene_kandidaten("skybot", limit=limit)
+        if not offen:
+            log.info("Keine offenen Kandidaten fuer SkyBoT.")
+            return
+
+        log.info("%d Kandidaten werden gegen SkyBoT geprueft.", len(offen))
+        geprueft = verworfen = 0
+        for row in offen:
+            if stop_event is not None and stop_event.is_set():
+                log.info("Stop angefordert - SkyBoT-Nachpruefung abgebrochen.")
+                break
+            coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg,
+                             frame="icrs")
+            try:
+                detektionen = self._anfrage(
+                    self.panstarrs.detektionen_fuer_obj, row["obj_id"], coord)
+            except Exception as e:
+                log.warning("Detektionen fuer Kandidat %s nicht ladbar: %s",
+                            row["obj_id"], str(e)[:80])
+                break  # technisches Problem - spaeter erneut versuchen
+
+            namen: list[str] = []
+            dienst_ok = True
+            for ep_coord, ep_zeit in self._repraesentative_epochen(
+                    detektionen, cfg.skybot_max_epochen):
+                tab, ok = self._anfrage(
+                    self.skybot.abfrage, ep_coord, ep_zeit,
+                    cfg.skybot_radius_arcsec)
+                if not ok:
+                    dienst_ok = False
+                    break
+                namen.extend(SkybotKatalog.treffer_namen(
+                    tab, cfg.skybot_radius_arcsec))
+
+            if not dienst_ok:
+                log.info("SkyBoT nicht erreichbar - Nachpruefung abgebrochen.")
+                break
+            if namen:
+                self.db.kandidat_verwerfen(
+                    row["id"], "SkyBoT: " + ", ".join(namen[:3]))
+                verworfen += 1
+                log.info("Kandidat %s verworfen (SkyBoT: %s)",
+                         row["obj_id"], ", ".join(namen[:3]))
+            else:
+                self.db.kandidat_pruefung_aktualisieren(
+                    row["id"], skybot_geprueft=True)
+            geprueft += 1
+
+        log.info("SkyBoT-Nachpruefung fertig: %d geprueft, %d verworfen.",
+                 geprueft, verworfen)
+
+    @staticmethod
+    def _repraesentative_epochen(detektionen, max_epochen: int) -> list:
+        """Bis zu `max_epochen` (coord, Time)-Paare aus den Detektionen,
+        gleichmaessig ueber den Beobachtungszeitraum gestreut."""
+        if detektionen is None or len(detektionen) == 0:
+            return []
+        if "obsTime" not in detektionen.colnames:
+            return []
+        obs = spalte_als_floats(detektionen["obsTime"])
+        ra = spalte_als_floats(detektionen["ra"], u.deg)
+        dec = spalte_als_floats(detektionen["dec"], u.deg)
+        gueltig = np.isfinite(obs) & np.isfinite(ra) & np.isfinite(dec)
+        if not gueltig.any():
+            return []
+        obs, ra, dec = obs[gueltig], ra[gueltig], dec[gueltig]
+
+        reihenfolge = np.argsort(obs)
+        obs, ra, dec = obs[reihenfolge], ra[reihenfolge], dec[reihenfolge]
+        n = len(obs)
+        if n > max_epochen > 0:
+            auswahl = np.unique(np.linspace(0, n - 1, max_epochen).round().astype(int))
+        else:
+            auswahl = np.arange(n)
+
+        ergebnis = []
+        for i in auswahl:
+            c = SkyCoord(ra=ra[i] * u.deg, dec=dec[i] * u.deg, frame="icrs")
+            ergebnis.append((c, zeit_aus_obstime(obs[i])))
+        return ergebnis
+
+    # --- Alert-Stream-Nachpruefung (ZTF-Broker) ------------------------------
+
+    def verify_alerts(self, limit: int = 500, stop_event=None):
+        """Prueft offene Kandidaten gegen ZTF Alert-Streams (ALeRCE/Fink).
+
+        Markiert Kandidaten, die aktuell im Alert-Stream auftauchen
+        (alerts_aktiv=1), statt sie zu verwerfen - aktuelle Aktivitaet ist
+        ein Hinweis, kein Ausschlusskriterium.
+        """
+        cfg = self.config
+        if not cfg.nutze_alertstreams:
+            log.info("Alert-Stream-Pruefung ist deaktiviert "
+                     "(nutze_alertstreams=False).")
+            return
+        offen = self.db.offene_kandidaten("alerts", limit=limit)
+        if not offen:
+            log.info("Keine offenen Kandidaten fuer Alert-Streams.")
+            return
+
+        log.info("%d Kandidaten werden gegen Alert-Streams geprueft.", len(offen))
+        geprueft = aktiv = 0
+        for row in offen:
+            if stop_event is not None and stop_event.is_set():
+                log.info("Stop angefordert - Alert-Pruefung abgebrochen.")
+                break
+            ergebnis = self._anfrage(aktivitaet_pruefen, cfg, row["ra"], row["dec"])
+            if not ergebnis["ok"]:
+                log.info("Alert-Broker nicht erreichbar - Pruefung abgebrochen.")
+                break
+            self.db.alerts_setzen(row["id"], ergebnis["aktiv"], ergebnis["info"])
+            geprueft += 1
+            if ergebnis["aktiv"]:
+                aktiv += 1
+                log.info("Kandidat %s aktiv: %s", row["obj_id"], ergebnis["info"])
+
+        log.info("Alert-Pruefung fertig: %d geprueft, %d aktiv.", geprueft, aktiv)
 
     # --- Cutouts auf Abruf ---------------------------------------------------
 

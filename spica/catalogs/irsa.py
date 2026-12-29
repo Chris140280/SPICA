@@ -44,6 +44,8 @@ log = logging.getLogger("spica")
 class IrsaKatalog:
     """Basis fuer IRSA-Kataloge (AllWISE, 2MASS)."""
 
+    host = "irsa.ipac.caltech.edu"  # fuer pro-Host-Rate-Limiting
+
     katalog_name = ""
 
     def __init__(self, config: SpicaConfig):

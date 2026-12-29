@@ -5,6 +5,9 @@ Einstiegspunkt mit Kommandozeile:
   py run_spica.py scan --start 1000 --anzahl 10     # 10 Kacheln ab ID 1000 scannen
   py run_spica.py scan --start 0 --anzahl 50 --worker 4 --nside 64
   py run_spica.py verify --katalog simbad            # offene SIMBAD-Abgleiche nachholen
+  py run_spica.py skybot --limit 200                 # Kandidaten gegen SkyBoT (Asteroiden) pruefen
+  py run_spica.py aktivitaet --limit 200             # Kandidaten gegen ZTF Alert-Streams pruefen
+  py run_spica.py tycho --download                   # lokalen Tycho-2-Katalog nachladen
   py run_spica.py cutouts --limit 20                 # Vorschaubilder fuer Top-20-Kandidaten
   py run_spica.py var --id 42                        # Variabilitaet eines Kandidaten pruefen
   py run_spica.py report                             # HTML/CSV-Report erzeugen
@@ -75,6 +78,18 @@ def main():
     p_var = sub.add_parser("var", help="Variabilitaet eines Kandidaten pruefen")
     p_var.add_argument("--id", type=int, required=True, help="Kandidaten-ID aus der DB")
 
+    p_skybot = sub.add_parser("skybot",
+                              help="Kandidaten gegen SkyBoT (Asteroiden/Kometen) pruefen")
+    p_skybot.add_argument("--limit", type=int, default=500)
+
+    p_alerts = sub.add_parser("aktivitaet",
+                              help="Kandidaten gegen ZTF Alert-Streams (ALeRCE/Fink) pruefen")
+    p_alerts.add_argument("--limit", type=int, default=500)
+
+    p_tycho = sub.add_parser("tycho", help="Lokalen Tycho-2-Katalog verwalten")
+    p_tycho.add_argument("--download", action="store_true",
+                         help="Katalog einmalig via Vizier herunterladen")
+
     sub.add_parser("report", help="HTML/CSV-Report erzeugen")
     sub.add_parser("status", help="Datenbank-Statistik anzeigen")
     sub.add_parser("gui", help="Grafische Oberflaeche starten")
@@ -110,6 +125,17 @@ def main():
         print(f"Report geschrieben: {pfad}")
         return
 
+    if args.befehl == "tycho":
+        from spica.catalogs.tycho import TychoKatalog
+        tycho = TychoKatalog(config)
+        if args.download:
+            ok = tycho.download()
+            print("Download:", "OK" if ok else "fehlgeschlagen")
+        verfuegbar = tycho.verfuegbar()
+        print(f"Tycho-2 lokal: {'verfuegbar' if verfuegbar else 'nicht verfuegbar'}"
+              f" ({config.tycho_pfad})")
+        return
+
     crawler = Crawler(config)
     try:
         if args.befehl == "scan":
@@ -134,6 +160,10 @@ def main():
             for band, d in ergebnis.get("baender", {}).items():
                 print(f"  {band}: n={d['n']} std={d['std']:.3f} "
                       f"min={d['min']:.2f} max={d['max']:.2f}")
+        elif args.befehl == "skybot":
+            crawler.verify_skybot(limit=args.limit)
+        elif args.befehl == "aktivitaet":
+            crawler.verify_alerts(limit=args.limit)
     finally:
         crawler.db.close()
 

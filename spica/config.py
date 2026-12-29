@@ -24,6 +24,8 @@ werden (siehe run_spica.py).
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import os
+import shutil
 import sys
 
 
@@ -113,7 +115,10 @@ class SpicaConfig:
 
     # --- Parallelitaet & Rate-Limiting ---
     worker_anzahl: int = 4  # parallele Kachel-Worker (1 = seriell)
-    anfragen_intervall_sekunden: float = 1.0  # min. Pause zwischen je zwei Netz-Anfragen (global)
+    # Min. Pause zwischen je zwei Anfragen an DENSELBEN Host (pro-Host-Limit;
+    # verschiedene Archive duerfen parallel angefragt werden)
+    anfragen_intervall_sekunden: float = 1.0
+    parallele_katalog_abfragen: bool = True  # Referenzkataloge einer Kachel parallel abfragen
 
     # --- Variabilitaet (PS1-Detection-Tabelle) ---
     variabilitaet_schwelle_mag: float = 0.3  # Std-Abweichung ueber Epochen
@@ -126,6 +131,66 @@ class SpicaConfig:
     retry_max_sekunden: float = 60.0
     http_timeout_sekunden: float = 120.0
     irsa_timeout_sekunden: float = 180.0  # IRSA (AllWISE/2MASS) ist langsam
+
+    # --- Himmelsfilter ---
+    # Kacheln mit |b| unter dieser galaktischen Breite ueberspringen
+    # (Sternendichte/Crowding in der Milchstrasse; None = Filter aus)
+    min_galactic_lat: float | None = None
+
+    # --- Eigenbewegungs-Korrektur ---
+    # Gaia-Positionen (Epoche 2016.0) werden mit pmra/pmdec auf die mittlere
+    # PS1-Epoche zurueckgerechnet, bevor gematcht wird. Verhindert
+    # Scheinkandidaten durch schnell wandernde Sterne (z. B. nahe Rote Zwerge).
+    eigenbewegung_korrektur: bool = True
+    ps1_referenz_epoche: float = 2014.0  # mittlere PS1-Epoche in Jahren ( konfigurierbar)
+
+    # --- Artefakt-Filter: helle Nachbarsterne ---
+    # Beugungsspikes/Geisterbilder nahe sehr heller Sterne erzeugen in PS1
+    # scheinbare Objekte. Kandidaten mit einem sehr hellen Gaia/Tycho-Stern
+    # im Umkreis erhalten das Flag "artefakt:heller_nachbar" (kein hartes
+    # Verwerfen - echte Begleiter sollen sichtbar bleiben).
+    heller_nachbar_aktiv: bool = True
+    heller_nachbar_max_mag: float = 10.0  # Gaia G bzw. Tycho V_T heller als dieser Wert
+    heller_nachbar_radius_arcsec: float = 45.0
+
+    # --- Gaia TAP-Upload ---
+    # Upload der PS1-Positionen mit serverseitigem Join. Live-Test 12/2026:
+    # anonyme Nutzer haben bei Gaia-TAP nur 60 s Ausfuehrungszeit, der Join
+    # gegen gaia_source ueberschreitet das zuverlaessig -> Default AUS.
+    # Der Crawler faellt automatisch auf die TAP-Kegelsuche zurueck.
+    nutze_gaia_tap_upload: bool = False
+    gaia_tap_url: str = "https://gea.esac.esa.int/tap-server/tap"
+    # Spaltenreduzierte Gaia-Kegelsuche ueber TAP (async): uebertrigt nur
+    # die benoetigten Spalten statt der vollen Zeile. Standard-Pfad;
+    # bei Fehlschlag faellt der Crawler auf astroquery zurueck.
+    gaia_tap_kegelsuche_aktiv: bool = True
+
+    # --- SkyBoT (Solar-System-Objekte, IMCCE) ---
+    # Nachpruefung gespeicherter Kandidaten gegen bekannte Asteroiden/
+    # Kometen zu den PS1-Beobachtungsepochen (Beobachtercode F51 = PS1).
+    nutze_skybot: bool = True
+    # Match-Radius pro Epoche. Achtung: SkyBoT antwortet bei sehr kleinen
+    # Kegeln und bei Bursts unzuverlässig (leere Ergebnisse) - die Abfragen
+    # laufen deshalb rate-limited ueber den Crawler, Radius nicht zu klein
+    # waehlen.
+    skybot_radius_arcsec: float = 10.0
+    skybot_max_epochen: int = 8  # max. Epochen pro Kandidat (gleichmaessig gestreut)
+    skybot_beobachter_code: str = "F51"  # Pan-STARRS1, Haleakala (MPC-Code)
+
+    # --- Lokaler Tycho-2-Katalog (Offline-Vorfilter) ---
+    # Helle bekannte Sterne werden lokal (ohne Netz) als Bonus-Referenz
+    # abgeglichen; ein Treffer verwirft den Kandidaten sofort.
+    nutze_tycho_lokal: bool = False  # benoetigt lokale Datei (siehe tycho_pfad)
+    tycho_pfad: str = "data/tycho2.csv"  # CSV mit Spalten ra_deg,dec_deg,vmag
+    tycho_download_aktiv: bool = True  # fehlenden Katalog einmalig via Vizier laden
+
+    # --- Alert-Streams (ZTF-Broker: ALeRCE/Fink) ---
+    # Experimentell: prueft Kandidaten gegen aktuelle ZTF-Alert-Streams.
+    # Default aus, da Broker-APIs bewegliche Ziele sind.
+    nutze_alertstreams: bool = False
+    alerce_aktiv: bool = True
+    fink_aktiv: bool = True
+    alert_radius_arcsec: float = 5.0
 
     # --- SIMBAD (Momentan haeufig gestoert; Mirror-Failover eingebaut) ---
     simbad_server: list = field(default_factory=lambda: [
@@ -145,11 +210,40 @@ class SpicaConfig:
 
     def __post_init__(self):
         """Bei gebundelter EXE (PyInstaller) relative Pfade auf das
-        EXE-Verzeichnis aufloesen, damit data/ neben der EXE landet."""
+        Benutzer-Datenverzeichnis aufloesen (%LOCALAPPDATA%\\SPICA).
+
+        Die Ablage neben der EXE ist seit 0.3.1 nicht mehr zulaessig:
+        Dort installiert der Installer nach C:\\Program Files\\SPICA,
+        wohin normale Benutzer nicht schreiben duerfen - das Programm
+        liess sich dann nur als Administrator starten."""
         if getattr(sys, "frozen", False):
-            basis = Path(sys.executable).resolve().parent
+            basis = benutzer_daten_ordner()
             for attr in ("datenbank_pfad", "cutout_ordner", "report_ordner",
-                         "log_datei", "backup_ordner"):
+                         "log_datei", "backup_ordner", "tycho_pfad"):
                 p = Path(getattr(self, attr))
                 if not p.is_absolute():
                     setattr(self, attr, str(basis / p))
+            _alte_daten_uebernehmen(basis)
+
+
+def benutzer_daten_ordner() -> Path:
+    """Benutzer-Schreibverzeichnis fuer SPICA-Daten (DB, Logs, Cutouts...)."""
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "SPICA"
+    return Path.home() / "AppData" / "Local" / "SPICA"
+
+
+def _alte_daten_uebernehmen(basis: Path) -> None:
+    """Einmalige Migration: Daten aus dem alten Ablageort (data/ neben
+    der EXE) ins Benutzerverzeichnis kopieren, damit bestehende
+    Installationen ihre Datenbank behalten. Fehler werden ignoriert -
+    im Zweifel startet SPICA mit einer leeren neuen Datenbank."""
+    alt = Path(sys.executable).resolve().parent / "data"
+    neu = basis / "data"
+    if neu.exists() or not (alt / "spica.db").exists():
+        return
+    try:
+        shutil.copytree(alt, neu)
+    except OSError:
+        pass

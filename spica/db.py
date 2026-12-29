@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS kandidaten (
     pm_dec          REAL,
     tns_geprueft    INTEGER NOT NULL DEFAULT 0,
     tns_name        TEXT NOT NULL DEFAULT '',
+    skybot_geprueft INTEGER NOT NULL DEFAULT 0,
+    alerts_geprueft INTEGER NOT NULL DEFAULT 0,
+    alerts_aktiv    INTEGER NOT NULL DEFAULT 0,
+    alerts_info     TEXT NOT NULL DEFAULT '',
     erstellt        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -119,6 +123,10 @@ MIGRATION_SPALTEN = {
         "pm_dec": "REAL",
         "tns_geprueft": "INTEGER NOT NULL DEFAULT 0",
         "tns_name": "TEXT NOT NULL DEFAULT ''",
+        "skybot_geprueft": "INTEGER NOT NULL DEFAULT 0",
+        "alerts_geprueft": "INTEGER NOT NULL DEFAULT 0",
+        "alerts_aktiv": "INTEGER NOT NULL DEFAULT 0",
+        "alerts_info": "TEXT NOT NULL DEFAULT ''",
     },
 }
 
@@ -267,7 +275,8 @@ class Datenbank:
         """Setzt z. B. simbad_geprueft=1 nach einer spaeteren Nachpruefung."""
         erlaubt = {"simbad_geprueft", "gaia_geprueft", "ned_geprueft",
                    "allwise_geprueft", "twomass_geprueft", "sdss_geprueft",
-                   "catwise_geprueft", "vlass_geprueft", "erosita_geprueft"}
+                   "catwise_geprueft", "vlass_geprueft", "erosita_geprueft",
+                   "skybot_geprueft", "alerts_geprueft"}
         sets = ", ".join(f"{k} = ?" for k in flags if k in erlaubt)
         werte = [int(v) for k, v in flags.items() if k in erlaubt]
         if not sets:
@@ -325,6 +334,14 @@ class Datenbank:
             (name, kandidat_id))
         self.conn.commit()
 
+    def alerts_setzen(self, kandidat_id: int, aktiv: bool, info: str):
+        """Speichert das Alert-Stream-Ergebnis (ALeRCE/Fink)."""
+        self.conn.execute(
+            """UPDATE kandidaten SET alerts_geprueft = 1, alerts_aktiv = ?,
+                   alerts_info = ? WHERE id = ?""",
+            (int(aktiv), info, kandidat_id))
+        self.conn.commit()
+
     # --- Abfragen fuer GUI/Reports ----------------------------------------
 
     def kandidaten_fuer_liste(self, nur_ausgedehnt: bool = False,
@@ -368,7 +385,8 @@ class Datenbank:
                   "ned": "ned_geprueft", "allwise": "allwise_geprueft",
                   "twomass": "twomass_geprueft", "sdss": "sdss_geprueft",
                   "catwise": "catwise_geprueft", "vlass": "vlass_geprueft",
-                  "erosita": "erosita_geprueft"}[katalog]
+                  "erosita": "erosita_geprueft", "skybot": "skybot_geprueft",
+                  "alerts": "alerts_geprueft"}[katalog]
         cur = self.conn.execute(
             f"""SELECT * FROM kandidaten
                 WHERE verworfen = 0 AND {spalte} = 0
@@ -395,6 +413,7 @@ class Datenbank:
             "kacheln_fertig": count("SELECT COUNT(*) FROM kacheln WHERE status = 'FERTIG'"),
             "kacheln_fehler": count("SELECT COUNT(*) FROM kacheln WHERE status = 'FEHLER'"),
             "kacheln_ausserhalb": count("SELECT COUNT(*) FROM kacheln WHERE status = 'AUSSERHALB'"),
+            "kacheln_uebersprungen": count("SELECT COUNT(*) FROM kacheln WHERE status = 'UEBERSPRUNGEN'"),
             "kandidaten_aktiv": count("SELECT COUNT(*) FROM kandidaten WHERE verworfen = 0"),
             "kandidaten_verworfen": count("SELECT COUNT(*) FROM kandidaten WHERE verworfen = 1"),
             "kandidaten_interessant": count(
@@ -405,4 +424,8 @@ class Datenbank:
                 "SELECT COUNT(*) FROM kandidaten WHERE verworfen = 0 AND cutout_pfad IS NOT NULL"),
             "simbad_nachpruefung_offen": count(
                 "SELECT COUNT(*) FROM kandidaten WHERE verworfen = 0 AND simbad_geprueft = 0"),
+            "skybot_nachpruefung_offen": count(
+                "SELECT COUNT(*) FROM kandidaten WHERE verworfen = 0 AND skybot_geprueft = 0"),
+            "kandidaten_aktiv_alerts": count(
+                "SELECT COUNT(*) FROM kandidaten WHERE verworfen = 0 AND alerts_aktiv = 1"),
         }

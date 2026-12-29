@@ -58,6 +58,8 @@ FILTER_ID_BAND = {1: "g", 2: "r", 3: "i", 4: "z", 5: "y"}
 
 
 class PanstarrsKatalog:
+    host = "catalogs.mast.stsci.edu"  # fuer pro-Host-Rate-Limiting
+
     def __init__(self, config: SpicaConfig):
         self.config = config
 

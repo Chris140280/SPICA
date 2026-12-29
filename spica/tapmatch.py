@@ -34,11 +34,16 @@ this service") - fuer NED bleibt der lokale Abgleich.
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import logging
+import time
+
 import astropy.units as u
 from astropy.table import Table
 import pyvo
 
 from .config import SpicaConfig
+
+log = logging.getLogger("spica")
 
 # ADQL-Join: eigene Tabelle TAP_UPLOAD.kandidaten gegen SIMBAD basic.
 # Der Join ueber eine CIRCLE pro Zeile ist in ADQL nicht direkt moeglich,
@@ -82,3 +87,92 @@ class TapAbgleich:
         if res is None or len(res) == 0:
             return set()
         return {int(r) for r in res["recno"]}
+
+
+# ADQL-Join: hochgeladene PS1-Positionen gegen gaiadr3.gaia_source.
+# Die Ergebnis-Spalten sind bewusst wie bei der klassischen Kegelsuche
+# benannt, damit die bestehenden Gaia-Helfer (skycoord, klassifikation,
+# g_mag, Propagation) unveraendert darauf arbeiten koennen.
+GAIA_UPLOAD_QUERY = """
+SELECT k.recno AS recno,
+       g.source_id AS source_id,
+       g.ra AS ra, g.dec AS dec,
+       g.pmra AS pmra, g.pmdec AS pmdec,
+       g.ref_epoch AS ref_epoch,
+       g.phot_g_mean_mag AS phot_g_mean_mag,
+       g.classprob_dsc_combmod_star AS classprob_dsc_combmod_star,
+       g.classprob_dsc_combmod_galaxy AS classprob_dsc_combmod_galaxy,
+       g.classprob_dsc_combmod_quasar AS classprob_dsc_combmod_quasar
+FROM TAP_UPLOAD.ps1 AS k
+JOIN gaiadr3.gaia_source AS g
+  ON CONTAINS(POINT('ICRS', g.ra, g.dec),
+              CIRCLE('ICRS', k.ra, k.dec, {radius_deg})) = 1
+"""
+
+
+class GaiaTapUpload:
+    """Gaia-Abgleich per TAP-Upload der PS1-Positionen.
+
+    Statt die komplette Gaia-Tabelle einer Kachel herunterzuladen (ROW_LIMIT-
+    Problem in sternreichen Feldern, grosse Datenmengen), werden nur die
+    PS1-Positionen hochgeladen. Der Server liefert ausschliesslich die
+    Gaia-Quellen in der Naehe der PS1-Objekte zurueck - mit allen Spalten,
+    die der Crawler braucht (Position, Eigenbewegung, G-Mag, DSC-Klassifikatoren).
+
+    Wirft eine Exception bei Fehlschlag - der Crawler faellt dann auf die
+    klassische Kegelsuche zurueck (und deaktiviert den Upload nach mehreren
+    Fehlschlagen fuer die Rest-Sitzung).
+    """
+
+    host = "gea.esac.esa.int"  # fuer pro-Host-Rate-Limiting
+
+    def __init__(self, config: SpicaConfig):
+        self.config = config
+        self.tap = pyvo.dal.TAPService(config.gaia_tap_url)
+
+    def suchradius_deg(self) -> float:
+        """Upload-Radius in Grad: groesser als alle clientseitigen Match-
+        Radien plus Reserve fuer die Eigenbewegungs-Propagation (Gaia-
+        Epoche 2016.0 vs. PS1-Epoche)."""
+        cfg = self.config
+        radien = [cfg.match_radius_arcsec, cfg.konflikt_suchradius_arcsec]
+        if cfg.heller_nachbar_aktiv:
+            radien.append(cfg.heller_nachbar_radius_arcsec)
+        reserve_arcsec = 10.0  # PM-Reserve (z. B. Barnard-stark: ~10 "/yr)
+        return (max(radien) + reserve_arcsec) / 3600.0
+
+    def abfrage(self, ra_werte, dec_werte) -> Table:
+        """Liefert eine Gaia-Tabelle nur mit Quellen in der Naehe der
+        uebergebenen PS1-Positionen. Wirft bei Fehlschlag eine Exception."""
+        cfg = self.config
+        tabelle = Table({
+            "recno": list(range(len(ra_werte))),
+            "ra": [float(r) for r in ra_werte],
+            "dec": [float(d) for d in dec_werte],
+        })
+        query = GAIA_UPLOAD_QUERY.format(
+            radius_deg=f"{self.suchradius_deg():.8f}")
+        ergebnis = self._execute(query, {"ps1": tabelle})
+        res = ergebnis.to_table()
+        return res if res is not None else Table()
+
+    def _execute(self, query: str, uploads: dict):
+        """Sync zuerst, async als Fallback (Gaia-TAP ist schwankend)."""
+        cfg = self.config
+        try:
+            return self.tap.run_sync(
+                query, uploads=uploads, timeout=cfg.http_timeout_sekunden)
+        except Exception as e:
+            log.info("Gaia-TAP sync fehlgeschlagen (%s) - versuche async.",
+                     str(e)[:100])
+
+        job = self.tap.submit_job(query, uploads=uploads).run()
+        deadline = time.monotonic() + cfg.http_timeout_sekunden
+        while time.monotonic() < deadline:
+            phase = str(job.phase).upper()
+            if phase == "COMPLETED":
+                return job.fetch_result()
+            if phase in ("ERROR", "ABORTED"):
+                raise RuntimeError(f"Gaia-TAP-Job ended with phase {phase}")
+            time.sleep(2.0)
+        raise TimeoutError("Gaia-TAP-Upload: Zeitlimit ueberschritten")
