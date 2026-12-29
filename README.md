@@ -255,6 +255,7 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `pause_sekunden` | 3.0 | Pause zwischen Kacheln (Server schonen) |
 | `simbad_server` | CDS, Harvard, IDIA | Mirror-Reihenfolge für SIMBAD |
 | `update_check_aktiv` | True | Beim Start automatisch nach neuen Versionen suchen (GitHub) |
+| `update_auto_install_aktiv` | True | Dialog: Update herunterladen + automatisch installieren (nur installierte EXE) |
 | `backup_bei_start` / `backup_max_anzahl` | True / 10 | Automatisches DB-Backup beim Start mit Rotation |
 | `backup_ordner` | data/backups | Ablageort der DB-Backups |
 
@@ -338,3 +339,17 @@ data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
   bis max. 7 Tage) und werden in dieser Zeit nicht erneut versucht; Erfolg
   setzt den Zähler zurück. Bei anhaltenden Archive-Störungen (z. B. MAST-504s)
   drosselt das adaptive Rate-Limit den betroffenen Host zusätzlich automatisch.
+- **Scan-Vorfilter:** Regions-Filter (PS1-Fussabdruck, galaktische Breite,
+  Polkappe) werden schon beim Aufbau der Kachelliste angewendet — gefilterte
+  Kacheln werden gebatcht in der DB markiert und nie an Worker dispatcht.
+  Der Scan beginnt damit effektiv bei der ersten nicht-gefilterten Kachel,
+  und der Scan-Plan loggt verständlich, warum ggf. 0 Kacheln zu bearbeiten
+  sind (gefiltert / erledigt / pausiert).
+- **Auto-Update:** Bei neuer Version fragt ein Dialog, ob das Setup
+  heruntergeladen und installiert werden soll. Der Download wird per
+  SHA256 gegen den Release-Digest verifiziert (ohne Prüfsumme kein
+  Download), vorher wird ein DB-Backup erstellt. Ein PowerShell-Helper
+  wartet auf das Ende von SPICA, startet das Setup silent (mit
+  UAC-Bestätigung) und startet SPICA danach ohne Admin-Rechte neu.
+  Abschaltbar über `update_auto_install_aktiv`; im Dev-Betrieb
+  (nicht gefroren) erscheint weiterhin nur der Browser-Link.

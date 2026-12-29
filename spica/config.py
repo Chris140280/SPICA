@@ -218,6 +218,7 @@ class SpicaConfig:
     # --- Update & Backup ---
     update_check_aktiv: bool = True  # beim Start nach Updates suchen
     update_check_intervall_tage: int = 7  # Mindestabstand zwischen Checks
+    update_auto_install_aktiv: bool = True  # Dialog: Update herunterladen + installieren
     backup_ordner: str = "data/backups"
     backup_bei_start: bool = True  # automatisches Backup beim GUI-Start
     backup_max_anzahl: int = 10  # maximale Anzahl aufbewahrter Backups

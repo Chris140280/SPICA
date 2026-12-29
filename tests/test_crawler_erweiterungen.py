@@ -420,3 +420,88 @@ def test_scan_parallel_ueberspringt_backoff_kacheln(tmp_path, monkeypatch):
         assert sorted(versucht) == [0, 1, 2, 4, 5]
     finally:
         crawler.db.close()
+
+
+# --- Scan-Vorfilter (Regionen vor dem Dispatch) --------------------------------
+
+def test_plane_kacheln_filtert_polkappen_vor_dem_dispatch(tmp_path):
+    """Polkappen-Kacheln werden gebatcht markiert und nie dispatched;
+    der Scan beginnt effektiv bei der ersten nicht-gefilterten Kachel."""
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.anfragen_intervall_sekunden = 0.0
+    crawler = Crawler(cfg)  # Default: max_dec = 88.0
+    try:
+        arbeit, stats = crawler._plane_kacheln(0, 30)
+        assert stats["gefiltert"] > 0
+        assert len(arbeit) > 0
+        # Keine Arbeits-Kachel liegt in der Polkappe
+        coords = crawler.raster.hp.healpix_to_skycoord(np.array(arbeit))
+        assert (coords.dec.deg <= cfg.max_dec).all()
+        # Gefilterte sind gebatcht als UEBERSPRUNGEN in der DB
+        n = crawler.db.conn.execute(
+            "SELECT COUNT(*) FROM kacheln WHERE status='UEBERSPRUNGEN'").fetchone()[0]
+        assert n == stats["gefiltert"]
+        # RING-Schema beginnt am Nordpol: gefilterte haben die niedrigsten IDs,
+        # die Arbeit beginnt dahinter
+        gefilterte_ids = [r["pixel_id"] for r in crawler.db.conn.execute(
+            "SELECT pixel_id FROM kacheln WHERE status='UEBERSPRUNGEN'")]
+        assert min(arbeit) > max(gefilterte_ids)
+    finally:
+        crawler.db.close()
+
+
+def test_plane_kacheln_ueberschreibt_erledigte_nicht(tmp_path):
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    crawler = Crawler(cfg)
+    try:
+        crawler.db.markiere_kachel(0, cfg.nside, STATUS_FERTIG, "frueher fertig")
+        arbeit, stats = crawler._plane_kacheln(0, 5)
+        row = crawler.db.kachel_status(0, cfg.nside)
+        assert row["status"] == STATUS_FERTIG  # nicht ueberschrieben
+        assert row["nachricht"] == "frueher fertig"
+        assert stats["erledigt"] == 1
+        assert 0 not in arbeit
+    finally:
+        crawler.db.close()
+
+
+def test_scan_plan_erklaert_null_kacheln(tmp_path):
+    """Wenn nichts zu tun ist, erklaeren die Statistiken warum."""
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    crawler = Crawler(cfg)
+    try:
+        for pid in range(5):
+            crawler.db.markiere_kachel(pid, cfg.nside, STATUS_FERTIG, "ok")
+        arbeit, stats = crawler._plane_kacheln(0, 5)
+        assert arbeit == []
+        assert stats["erledigt"] == 5
+        assert stats["gefiltert"] == 0
+    finally:
+        crawler.db.close()
+
+
+def test_scan_startet_ausserhalb_der_polkappen(tmp_path, monkeypatch):
+    """Im kompletten Scan-Lauf erreicht keine Polkappen-Kachel den Worker."""
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.anfragen_intervall_sekunden = 0.0
+    cfg.pause_sekunden = 0.0
+    versucht = []
+
+    def fake_bearbeite(self, pixel_id):
+        versucht.append(pixel_id)
+        self.db.markiere_kachel(pixel_id, self.config.nside, STATUS_FERTIG, "ok")
+        return STATUS_FERTIG
+
+    monkeypatch.setattr(Crawler, "bearbeite_kachel", fake_bearbeite)
+    crawler = Crawler(cfg)  # Default max_dec = 88.0
+    try:
+        crawler.scan_parallel(start=0, anzahl=30, worker_anzahl=2)
+        assert len(versucht) > 0
+        coords = crawler.raster.hp.healpix_to_skycoord(np.array(versucht))
+        assert (coords.dec.deg <= 88.0).all()
+    finally:
+        crawler.db.close()

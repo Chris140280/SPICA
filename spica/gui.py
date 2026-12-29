@@ -32,6 +32,9 @@ import logging
 import logging.handlers
 import queue
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import threading
 import webbrowser
 import tkinter as tk
@@ -49,7 +52,8 @@ from .report import erstelle_report
 from .onlineinfo import online_info_abfragen, browser_links
 from .tns import tns_pruefen, tns_link
 from .aladin import aladin_oeffnen
-from .update import geprueft_aktuellste_version, update_hinweis_text
+from .update import (geprueft_aktuellste_version, update_hinweis_text,
+                     update_herunterladen, update_helper_skript_erstellen)
 from .backup import (backup_erstellen, backup_wiederherstellen,
                      verfuegbare_backups, datenbank_datei_ersetzen)
 from .exporter import export_csv, export_html, export_xml
@@ -123,6 +127,7 @@ class SpicaApp(ctk.CTk):
         self._logo_ref = None
         self._aktive_tab = "dashboard"
         self._kandidaten_map = {}
+        self._update_dlg = None  # offenes Update-Dialogfenster (Duplikat-Schutz)
 
         self.title("SPICA \u2013 Survey Pipeline for Identifying Celestial Anomalies")
         self.geometry("1280x800")
@@ -404,6 +409,124 @@ class SpicaApp(ctk.CTk):
                 self.log_queue.put(("update_fertig", ergebnis))
             threading.Thread(target=run, daemon=True).start()
 
+    # ---------------------------------------------------------- Auto-Update
+
+    def _update_dialog_oeffnen(self, ergebnis: dict):
+        """Dialog: neue Version herunterladen und automatisch installieren?
+
+        Nur in der installierten (gefrorenen) App sinnvoll - im Dev-Betrieb
+        (py spica_gui.py) faellt der Aufrufer auf den Browser-Link zurueck.
+        """
+        if self._update_dlg is not None and self._update_dlg.winfo_exists():
+            return  # Dialog ist bereits offen
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("SPICA Update")
+        dlg.geometry("480x300")
+        dlg.transient(self)
+        self._update_dlg = dlg
+
+        gross_mb = (ergebnis.get("asset_size") or 0) / 1e6
+        info = (
+            f"Neue Version {ergebnis['neueste']} verfuegbar "
+            f"(installiert: {ergebnis['aktuell']}).\n\n"
+            f"Release: {ergebnis['release_name']}\n"
+            f"Download: {ergebnis.get('asset_name', '')} ({gross_mb:.0f} MB)\n\n"
+            "Herunterladen und installieren?\n"
+            "SPICA wird dazu kurz beendet, das Setup startet mit "
+            "UAC-Bestaetigung,\nund SPICA wird anschliessend neu gestartet. "
+            "Vorher wird ein Backup erstellt.")
+        ctk.CTkLabel(dlg, text=info, justify="left", wraplength=440).pack(
+            padx=20, pady=(20, 10))
+
+        self._update_fortschritt = ctk.CTkProgressBar(dlg, width=440)
+        self._update_fortschritt.set(0)
+        self._update_fortschritt.pack(padx=20, pady=5)
+        self._update_status = ctk.CTkLabel(dlg, text="", text_color="gray")
+        self._update_status.pack(padx=20, pady=5)
+
+        button_frame = ctk.CTkFrame(dlg, fg_color="transparent")
+        button_frame.pack(pady=15)
+        self._update_ja_button = ctk.CTkButton(
+            button_frame, text="Ja, installieren",
+            command=lambda: self._update_download_starten(ergebnis))
+        self._update_ja_button.pack(side="left", padx=10)
+        self._update_nein_button = ctk.CTkButton(
+            button_frame, text="Später", fg_color="gray",
+            command=dlg.destroy)
+        self._update_nein_button.pack(side="left", padx=10)
+
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.grab_set()
+
+    def _update_download_starten(self, ergebnis: dict):
+        """Startet den Download in einem Worker-Thread."""
+        self._update_ja_button.configure(state="disabled")
+        self._update_nein_button.configure(state="disabled")
+        self._update_status.configure(text="Laedt herunter...",
+                                      text_color="gray")
+
+        def run():
+            ziel_ordner = Path(tempfile.gettempdir()) / "SPICA-Update"
+
+            def fortschritt(geladen, gesamt):
+                self.log_queue.put(("update_fortschritt", (geladen, gesamt)))
+
+            res = update_herunterladen(ergebnis, ziel_ordner, fortschritt)
+            self.log_queue.put(("update_download_fertig", res))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _update_download_auswerten(self, res: dict):
+        """Wird im GUI-Thread nach dem Download aufgerufen."""
+        if not res.get("erfolg"):
+            fehler = res.get("fehler", "Unbekannter Fehler")
+            self._log_append(f"Update-Download fehlgeschlagen: {fehler}")
+            if self._update_dlg is not None and self._update_dlg.winfo_exists():
+                self._update_status.configure(text=f"Fehler: {fehler}",
+                                              text_color="#a53f3f")
+                self._update_ja_button.configure(state="normal")
+                self._update_nein_button.configure(state="normal")
+            return
+
+        pfad = res["pfad"]
+        self._log_append(f"Update heruntergeladen und geprueft: {pfad.name}")
+
+        # Frisch-Backup vor dem Upgrade
+        try:
+            backup = backup_erstellen(
+                self.config.datenbank_pfad,
+                self.config.backup_ordner,
+                self.config.backup_max_anzahl)
+            if backup:
+                self._log_append(f"Backup vor Update: {backup.name}")
+        except Exception as e:
+            self._log_append(f"Backup vor Update fehlgeschlagen: {e}")
+
+        # Helper starten, der nach dem Beenden das Setup ausfuehrt
+        try:
+            install_ordner = Path(sys.executable).resolve().parent
+            helper = (Path(tempfile.gettempdir()) / "SPICA-Update"
+                      / "update_helper.ps1")
+            update_helper_skript_erstellen(pfad, install_ordner, helper)
+            subprocess.Popen(
+                ["powershell", "-ExecutionPolicy", "Bypass",
+                 "-WindowStyle", "Hidden", "-File", str(helper)],
+                creationflags=(getattr(subprocess, "DETACHED_PROCESS", 0x8)
+                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP",
+                                         0x200)))
+        except Exception as e:
+            self._log_append(f"Update-Helper konnte nicht starten: {e}")
+            if self._update_dlg is not None and self._update_dlg.winfo_exists():
+                self._update_status.configure(
+                    text=f"Fehler: {e}", text_color="#a53f3f")
+                self._update_ja_button.configure(state="normal")
+                self._update_nein_button.configure(state="normal")
+            return
+
+        self._log_append("Setup wird gestartet - SPICA wird beendet.")
+        self.after(300, self._beenden)
+
     def _config_editor_oeffnen(self):
         """Oeffnet einen Dialog zum Bearbeiten der wichtigsten Config-Werte."""
         dlg = ctk.CTkToplevel(self)
@@ -427,6 +550,7 @@ class SpicaApp(ctk.CTk):
             ("worker_anzahl", "Parallele Worker", "4"),
             ("anfragen_intervall_sekunden", "Anfragen-Intervall [s]", "1.0"),
             ("pause_sekunden", "Pause zwischen Kacheln [s]", "3.0"),
+            ("update_auto_install_aktiv", "Auto-Update-Dialog (1=an, 0=aus)", "1"),
         ]
 
         entries = {}
@@ -1467,9 +1591,26 @@ class SpicaApp(ctk.CTk):
                         self.dashboard_status.configure(
                             text=text, text_color="#e0a030")
                         self._log_append(f"UPDATE VERFUEGBAR: {ergebnis['neueste']}")
+                        # Auto-Update-Dialog nur in der installierten App
+                        # und wenn ein Setup-Asset mit Download-Link vorliegt
+                        if (self.config.update_auto_install_aktiv
+                                and getattr(sys, "frozen", False)
+                                and ergebnis.get("asset_url")):
+                            self._update_dialog_oeffnen(ergebnis)
                     else:
                         self.dashboard_status.configure(
                             text=text, text_color="gray")
+                elif art == "update_fortschritt":
+                    geladen, gesamt = wert
+                    if (self._update_dlg is not None
+                            and self._update_dlg.winfo_exists()):
+                        anteil = geladen / gesamt if gesamt else 0.0
+                        self._update_fortschritt.set(min(1.0, anteil))
+                        self._update_status.configure(
+                            text=f"{geladen / 1e6:.1f} / {gesamt / 1e6:.0f} MB",
+                            text_color="gray")
+                elif art == "update_download_fertig":
+                    self._update_download_auswerten(wert)
                 elif art == "backup_fertig":
                     pfad = wert
                     if pfad:

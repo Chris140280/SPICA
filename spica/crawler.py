@@ -448,17 +448,21 @@ class Crawler:
                                             STATUS_UEBERSPRUNGEN))
 
     def _kachel_backoff_aktiv(self, pixel_id: int) -> bool:
-        """True, wenn die Kachel wegen wiederholter Fehlschlaege pausiert.
+        """True, wenn die Kachel wegen wiederholter Fehlschlaege pausiert."""
+        vorhanden = self.db.kachel_status(pixel_id, self.config.nside)
+        if vorhanden is None:
+            return False
+        return self._backoff_aktiv_fuer(vorhanden, self.config)
+
+    @staticmethod
+    def _backoff_aktiv_fuer(vorhanden, cfg) -> bool:
+        """Backoff-Pruefung fuer eine bereits geladene Kachel-Zeile.
 
         Ab `fehler_backoff_schwelle` Fehlschlaegen wartet die Kachel
         `fehler_backoff_basis_sekunden * 2^(fehler - schwelle)` (gedeckelt
         auf `fehler_backoff_max_sekunden`), gemessen ab dem letzten
-        Fehlschlag (zeitstempel der Kachel-Zeile). Verhindert, dass
-        persistent gestörte Kacheln bei jedem Scan-Lauf sofort wieder
-        den (ohnehin überlasteten) Server belasten."""
-        cfg = self.config
-        vorhanden = self.db.kachel_status(pixel_id, cfg.nside)
-        if vorhanden is None or vorhanden["status"] != STATUS_FEHLER:
+        Fehlschlag (zeitstempel der Kachel-Zeile)."""
+        if vorhanden["status"] != STATUS_FEHLER:
             return False
         zaehler = vorhanden["fehler_zaehler"] if "fehler_zaehler" in vorhanden.keys() else 0
         if zaehler < cfg.fehler_backoff_schwelle:
@@ -475,20 +479,85 @@ class Crawler:
         vergangen = (datetime.now(timezone.utc) - zuletzt).total_seconds()
         return vergangen < warten
 
+    def _plane_kacheln(self, start: int, anzahl: int | None) -> tuple[list, dict]:
+        """Bereitet die Scan-Liste vor und filtert Regionen VOR dem Dispatch.
+
+        Kacheln in gefilterten Regionen (PS1-Fussabdruck, galaktische
+        Breite, Polkappe) werden gebatcht in der DB markiert und landen
+        nicht in der Arbeitsliste - der Scan beginnt damit effektiv bei
+        der ersten nicht-gefilterten Kachel. Bereits erledigte und
+        pausierte (Backoff) Kacheln werden uebersprungen.
+
+        Liefert (arbeitsliste, statistik-dict)."""
+        cfg = self.config
+        ids = list(self.raster.kachel_ids(start, anzahl))
+        stats = {"gefiltert": 0, "erledigt": 0, "pausiert": 0}
+        if not ids:
+            return [], stats
+
+        # Bestehende Status auf einen Schlag laden (statt Queries pro Kachel)
+        vorhanden = {row["pixel_id"]: row for row in self.db.conn.execute(
+            "SELECT pixel_id, status, fehler_zaehler, zeitstempel"
+            " FROM kacheln WHERE nside = ?", (cfg.nside,))}
+
+        coords = self.raster.hp.healpix_to_skycoord(np.array(ids))
+        dec = coords.dec.deg
+        gal_b = (np.abs(coords.galactic.b.deg)
+                 if cfg.min_galactic_lat is not None else None)
+
+        arbeit = []
+        gefiltert = []
+        for i, pid in enumerate(ids):
+            row = vorhanden.get(pid)
+            if row is not None:
+                if row["status"] in (STATUS_FERTIG, STATUS_AUSSERHALB,
+                                     STATUS_UEBERSPRUNGEN):
+                    stats["erledigt"] += 1
+                    continue
+                if self._backoff_aktiv_fuer(row, cfg):
+                    stats["pausiert"] += 1
+                    continue
+            # Regions-Filter (Reihenfolge wie in bearbeite_kachel)
+            if dec[i] < cfg.dec_min_panstarrs:
+                gefiltert.append((pid, STATUS_AUSSERHALB,
+                                  f"dec={dec[i]:.2f} < {cfg.dec_min_panstarrs}"))
+                continue
+            if gal_b is not None and gal_b[i] < cfg.min_galactic_lat:
+                gefiltert.append((pid, STATUS_UEBERSPRUNGEN,
+                                  f"|b|={gal_b[i]:.2f} < {cfg.min_galactic_lat}"))
+                continue
+            if cfg.max_dec is not None and dec[i] > cfg.max_dec:
+                gefiltert.append((pid, STATUS_UEBERSPRUNGEN,
+                                  f"dec={dec[i]:.2f} > {cfg.max_dec} (Polkappe)"))
+                continue
+            arbeit.append(pid)
+
+        if gefiltert:
+            self.db.markiere_kacheln_batch(
+                [(pid, cfg.nside, status, msg) for pid, status, msg in gefiltert])
+            stats["gefiltert"] = len(gefiltert)
+        return arbeit, stats
+
+    def _log_scan_plan(self, arbeit: list, stats: dict, worker: int):
+        """Verstaendliche Scan-Zusammenfassung (ersetzt das irritierende
+        '0 Kacheln auf N Worker verteilt' ohne Erklaerung)."""
+        log.info("Scan-Plan: %d zu bearbeiten, %d gefiltert uebersprungen, "
+                 "%d bereits erledigt, %d pausiert (Backoff).",
+                 len(arbeit), stats["gefiltert"], stats["erledigt"],
+                 stats["pausiert"])
+        if arbeit:
+            log.info("Paralleler Scan: %d Kacheln auf %d Worker verteilt.",
+                     len(arbeit), worker)
+
     def scan(self, start: int = 0, anzahl: int | None = None, stop_event=None):
         """Serieller Scan (worker_anzahl=1)."""
         cfg = self.config
-        for pixel_id in self.raster.kachel_ids(start, anzahl):
+        arbeit, stats = self._plane_kacheln(start, anzahl)
+        self._log_scan_plan(arbeit, stats, worker=1)
+        for pixel_id in arbeit:
             if stop_event is not None and stop_event.is_set():
                 log.info("Stop angefordert - Crawler haelt an.")
                 break
-            if self._kachel_erledigt(pixel_id):
-                log.info("Kachel %d bereits erledigt - uebersprungen.", pixel_id)
-                continue
-            if self._kachel_backoff_aktiv(pixel_id):
-                log.info("Kachel %d pausiert (Fehler-Backoff) - uebersprungen.",
-                         pixel_id)
-                continue
             try:
                 self.bearbeite_kachel(pixel_id)
             except Exception as e:
@@ -504,19 +573,8 @@ class Crawler:
         if worker == 1:
             return self.scan(start, anzahl, stop_event)
 
-        kacheln = []
-        pausiert = 0
-        for pid in self.raster.kachel_ids(start, anzahl):
-            if self._kachel_erledigt(pid):
-                continue
-            if self._kachel_backoff_aktiv(pid):
-                pausiert += 1
-                continue
-            kacheln.append(pid)
-        if pausiert:
-            log.info("%d Kacheln pausieren wegen Fehler-Backoff.", pausiert)
-        log.info("Paralleler Scan: %d Kacheln auf %d Worker verteilt.",
-                 len(kacheln), worker)
+        kacheln, stats = self._plane_kacheln(start, anzahl)
+        self._log_scan_plan(kacheln, stats, worker)
 
         limiter = RateLimiterPool(
             cfg.anfragen_intervall_sekunden,

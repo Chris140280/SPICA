@@ -194,6 +194,25 @@ class Datenbank:
         )
         self.conn.commit()
 
+    def markiere_kacheln_batch(self, eintraege: list[tuple]):
+        """Markiert viele Kacheln in einem Commit (fuer den Scan-Vorfilter).
+
+        eintraege: Tupel (pixel_id, nside, status, nachricht). Der
+        fehler_zaehler wird auf 0 gesetzt (gefilterte Kacheln sind keine
+        Fehler) - muss zu markiere_kachel passen."""
+        if not eintraege:
+            return
+        self.conn.executemany(
+            """INSERT INTO kacheln (pixel_id, nside, status, nachricht, simbad_geprueft, fehler_zaehler, zeitstempel)
+               VALUES (?, ?, ?, ?, 0, 0, datetime('now'))
+               ON CONFLICT(pixel_id) DO UPDATE SET
+                   nside=excluded.nside, status=excluded.status,
+                   nachricht=excluded.nachricht,
+                   fehler_zaehler=0,
+                   zeitstempel=excluded.zeitstempel""",
+            eintraege)
+        self.conn.commit()
+
     # --- Kandidaten ------------------------------------------------------
 
     def bekannte_obj_ids(self, obj_ids: list[str]) -> set[str]:
