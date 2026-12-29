@@ -36,15 +36,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageTk
 
 from . import __version__
+from . import scanmap
 from .config import SpicaConfig
 from .crawler import Crawler
 from .db import Datenbank
@@ -57,6 +59,7 @@ from .update import (geprueft_aktuellste_version, update_hinweis_text,
 from .backup import (backup_erstellen, backup_wiederherstellen,
                      verfuegbare_backups, datenbank_datei_ersetzen)
 from .exporter import export_csv, export_html, export_xml
+from .hilfe import KAPITEL, kapitel_finden
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 ERSTELLER = "CHFDev \u2013 Christian Franke"
@@ -128,6 +131,19 @@ class SpicaApp(ctk.CTk):
         self._aktive_tab = "dashboard"
         self._kandidaten_map = {}
         self._update_dlg = None  # offenes Update-Dialogfenster (Duplikat-Schutz)
+        self._hilfe_aktuelles_kapitel = None  # zuletzt gezeigtes Hilfe-Kapitel
+
+        # Zustand der Scan-Animation (Dashboard rechts)
+        self.SCANMAP_BREITE = 512
+        self.SCANMAP_HOEHE = 256
+        self._scanmap_raster = None      # Kachel-ID je Bildpixel (lazy)
+        self._scanmap_nside = None       # nside, fuer das das Raster gilt
+        self._scanmap_basis = None       # eingefärbtes Basisbild (numpy)
+        self._scanmap_zentren = []       # (ra, dec) der Kandidaten-Kacheln
+        self._scanmap_ref = None         # PhotoImage-Referenz gegen GC
+        self._scanmap_phase = 0.0        # Sweep-Position
+        self._scanmap_phase_marker = 0.0  # Puls-Phase der Kandidaten-Marker
+        self._scanmap_letzter_refresh = 0.0
 
         self.title("SPICA \u2013 Survey Pipeline for Identifying Celestial Anomalies")
         self.geometry("1280x800")
@@ -145,11 +161,15 @@ class SpicaApp(ctk.CTk):
         self._baue_dashboard()
         self._baue_scan()
         self._baue_kandidaten()
+        self._baue_hilfe()
         self._baue_info()
         self._zeige("dashboard")
 
         self.after(100, self._queue_polling)
         self.protocol("WM_DELETE_WINDOW", self._beenden)
+
+        # Scan-Animation auf dem Dashboard (eigener, leichter Tick)
+        self.after(200, self._scanmap_tick)
 
         # Auto-Backup + Update-Check beim Start (in Background-Thread)
         self.after(500, self._auto_backup_und_update_check)
@@ -159,7 +179,7 @@ class SpicaApp(ctk.CTk):
     def _baue_sidebar(self):
         self.sidebar = ctk.CTkFrame(self, width=210, corner_radius=0)
         self.sidebar.grid(row=0, column=0, sticky="nsew")
-        self.sidebar.grid_rowconfigure(6, weight=1)
+        self.sidebar.grid_rowconfigure(7, weight=1)
 
         logo_pfad = ASSETS / "spica_icon_128.png"
         if logo_pfad.exists():
@@ -182,6 +202,7 @@ class SpicaApp(ctk.CTk):
                 ("dashboard", "Dashboard"),
                 ("scan", "Scan"),
                 ("kandidaten", "Kandidaten"),
+                ("hilfe", "Hilfe"),
                 ("info", "Info")]):
             btn = ctk.CTkButton(self.sidebar, text=text, anchor="w",
                                 command=lambda k=key: self._zeige(k))
@@ -190,13 +211,14 @@ class SpicaApp(ctk.CTk):
 
         ctk.CTkLabel(self.sidebar, text=f"v{__version__}\n{ERSTELLER}",
                      font=ctk.CTkFont(size=10), text_color="gray",
-                     justify="center").grid(row=7, column=0, padx=10, pady=16)
+                     justify="center").grid(row=8, column=0, padx=10, pady=16)
 
     def _zeige(self, key: str):
         self._aktive_tab = key
         for name, frame in (("dashboard", self.frame_dashboard),
                             ("scan", self.frame_scan),
                             ("kandidaten", self.frame_kandidaten),
+                            ("hilfe", self.frame_hilfe),
                             ("info", self.frame_info)):
             if name == key:
                 frame.grid(row=0, column=1, sticky="nsew", padx=18, pady=18)
@@ -209,6 +231,9 @@ class SpicaApp(ctk.CTk):
             self._aktualisiere_dashboard()
         elif key == "kandidaten":
             self._kandidaten_laden()
+        elif key == "hilfe":
+            self._hilfe_kapitel_zeigen(
+                self._hilfe_aktuelles_kapitel or KAPITEL[0]["id"])
 
     # ---------------------------------------------------------- Dashboard
 
@@ -268,18 +293,50 @@ class SpicaApp(ctk.CTk):
                                              text_color="gray")
         self.dashboard_status.grid(row=3, column=0, sticky="w", padx=8, pady=8)
 
-        # Live-Log (Terminal-Ansicht fuer alle Aufgaben)
-        ctk.CTkLabel(self.frame_dashboard, text="Live-Log",
+        # Unterer Bereich zweigeteilt: Live-Log links, Scan-Animation rechts
+        unten = ctk.CTkFrame(self.frame_dashboard, fg_color="transparent")
+        unten.grid(row=4, column=0, sticky="nsew", padx=8, pady=(4, 8))
+        unten.grid_columnconfigure(0, weight=1, uniform="dashboard_unten")
+        unten.grid_columnconfigure(1, weight=1, uniform="dashboard_unten")
+        unten.grid_rowconfigure(1, weight=1)
+        self.frame_dashboard.grid_rowconfigure(4, weight=1)
+
+        # Links: Live-Log (Terminal-Ansicht fuer alle Aufgaben)
+        ctk.CTkLabel(unten, text="Live-Log",
                      font=ctk.CTkFont(size=14, weight="bold"),
-                     anchor="w").grid(row=4, column=0, sticky="w",
-                                      padx=8, pady=(4, 2))
+                     anchor="w").grid(row=0, column=0, sticky="w",
+                                      pady=(0, 2))
         self.dashboard_log_box = ctk.CTkTextbox(
-            self.frame_dashboard, wrap="word", height=240,
+            unten, wrap="word", height=240,
             font=ctk.CTkFont(family="Consolas", size=12))
-        self.dashboard_log_box.grid(row=5, column=0, sticky="nsew",
-                                    padx=8, pady=(0, 8))
+        self.dashboard_log_box.grid(row=1, column=0, sticky="nsew",
+                                    padx=(0, 4))
         self.dashboard_log_box.configure(state="disabled")
-        self.frame_dashboard.grid_rowconfigure(5, weight=1)
+
+        # Rechts: Scan-Animation (HEALPix-Kachelstatus als Himmelskarte)
+        ctk.CTkLabel(unten, text="Scan-Animation",
+                     font=ctk.CTkFont(size=14, weight="bold"),
+                     anchor="w").grid(row=0, column=1, sticky="w",
+                                      pady=(0, 2))
+        self.scanmap_label = tk.Label(unten, bg="#2b2b2b",
+                                      highlightthickness=0)
+        self.scanmap_label.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
+
+        # Legende + Statuszeile unter der Karte
+        legende = ctk.CTkFrame(unten, fg_color="transparent")
+        legende.grid(row=2, column=1, sticky="w", padx=(4, 0), pady=(2, 0))
+        for i, (farbe, text) in enumerate([
+                ("#1e783c", "fertig"), ("#a53232", "Fehler"),
+                ("#eba528", "Kandidaten"), ("#414150", "uebersprungen"),
+                ("#101624", "offen")]):
+            tk.Label(legende, bg=farbe, width=2, height=1,
+                     highlightthickness=0).grid(row=0, column=i * 2,
+                                                padx=(0, 2))
+            ctk.CTkLabel(legende, text=text, font=ctk.CTkFont(size=11)).grid(
+                row=0, column=i * 2 + 1, padx=(0, 8))
+        self.scanmap_status = ctk.CTkLabel(
+            unten, text="", text_color="gray", font=ctk.CTkFont(size=11))
+        self.scanmap_status.grid(row=3, column=1, sticky="w", padx=(4, 0))
 
     def _aktualisiere_dashboard(self):
         try:
@@ -291,6 +348,75 @@ class SpicaApp(ctk.CTk):
             lbl.configure(text=str(statistik.get(schluessel, "-")))
         self.dashboard_status.configure(
             text=f"Datenbank: {self.config.datenbank_pfad}")
+
+    # ------------------------------------------------------ Scan-Animation
+
+    def _scanmap_tick(self):
+        """Leichter Tick fuer die Dashboard-Karte (alle ~120 ms)."""
+        try:
+            if self._aktive_tab == "dashboard" and self.winfo_exists():
+                self._scanmap_frame_zeichnen()
+        except Exception:
+            pass  # Animation darf die GUI nie zum Absturz bringen
+        self.after(120, self._scanmap_tick)
+
+    def _scanmap_frame_zeichnen(self):
+        """Zeichnet ein Animations-Frame: Basisbild + optional Radar-Sweep."""
+        scan_aktiv = bool(self.worker and self.worker.is_alive())
+        nside = self.config.nside
+
+        # Raster lazy aufbauen (bei nside-Wechsel neu)
+        if self._scanmap_raster is None or self._scanmap_nside != nside:
+            self._scanmap_raster = scanmap.pixel_raster(
+                nside, self.SCANMAP_BREITE, self.SCANMAP_HOEHE)
+            self._scanmap_nside = nside
+            self._scanmap_basis = None
+            self._scanmap_letzter_refresh = 0.0
+
+        # Kachel-Status alle 2 s aus der DB nachladen
+        jetzt = time.monotonic()
+        if jetzt - self._scanmap_letzter_refresh > 2.0:
+            self._scanmap_status_laden(nside)
+            self._scanmap_letzter_refresh = jetzt
+
+        if self._scanmap_basis is None:
+            return
+
+        # Pulsierende Kandidaten-Marker (laufen auch im Leerlauf, damit
+        # Kandidaten auf der Karte ins Auge fallen)
+        self._scanmap_phase_marker = (self._scanmap_phase_marker + 0.12) % 6.2832
+        bild = scanmap.marker_zeichnen(
+            self._scanmap_basis, self._scanmap_zentren,
+            phase=self._scanmap_phase_marker)
+
+        if scan_aktiv:
+            # Radar-Sweep laeuft nur, waehrend ein Scan aktiv ist
+            self._scanmap_phase = (self._scanmap_phase + 6.0) % self.SCANMAP_BREITE
+            bild = scanmap.radar_sweep(bild, self._scanmap_phase)
+
+        photo = ImageTk.PhotoImage(Image.fromarray(bild))
+        self.scanmap_label.configure(image=photo)
+        self._scanmap_ref = photo
+        self.scanmap_status.configure(
+            text=(("Scan laeuft - Sweep aktiv" if scan_aktiv
+                   else "Kein Scan aktiv")
+                  + f"  |  nside={nside}  |  RA 0-360°, DEC +90..-90°"))
+
+    def _scanmap_status_laden(self, nside: int):
+        """Liest Kachel-Status und Kandidaten-Kacheln aus der DB (GUI-Thread)."""
+        try:
+            status = {pid: st for pid, st in self.db.conn.execute(
+                "SELECT pixel_id, status FROM kacheln WHERE nside = ?",
+                (nside,))}
+            kandidat_pixel = {r[0] for r in self.db.conn.execute(
+                "SELECT DISTINCT pixel_id FROM kandidaten "
+                "WHERE verworfen = 0 AND pixel_id IS NOT NULL")}
+        except sqlite3.Error:
+            return
+        self._scanmap_basis = scanmap.basis_karte(
+            nside, self._scanmap_raster, status, kandidat_pixel,
+            dec_min_panstarrs=self.config.dec_min_panstarrs)
+        self._scanmap_zentren = scanmap.kandidat_zentren(nside, kandidat_pixel)
 
     def _report_erzeugen(self):
         try:
@@ -608,7 +734,7 @@ class SpicaApp(ctk.CTk):
         self.entry_start.insert(0, "0")
         self.entry_start.grid(row=0, column=1, padx=(6, 16))
 
-        ctk.CTkLabel(eingaben, text="Anzahl:").grid(row=0, column=2)
+        ctk.CTkLabel(eingaben, text="Anzahl (0 = alle offenen):").grid(row=0, column=2)
         self.entry_anzahl = ctk.CTkEntry(eingaben, width=90)
         self.entry_anzahl.insert(0, "10")
         self.entry_anzahl.grid(row=0, column=3, padx=(6, 16))
@@ -1428,6 +1554,78 @@ class SpicaApp(ctk.CTk):
             fig.savefig(pfad, facecolor=fig.get_facecolor())
             self._log_append(f"Farb-Diagramm gespeichert: {pfad}")
         plt.close(fig)
+
+    # ---------------------------------------------------------------- Hilfe
+
+    def _baue_hilfe(self):
+        """Hilfe-Bereich: Kapitelliste links, Handbuch-Text rechts."""
+        self.frame_hilfe = ctk.CTkFrame(self)
+        self.frame_hilfe.grid_columnconfigure(1, weight=1)
+        self.frame_hilfe.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(self.frame_hilfe, text="Hilfe & Handbuch",
+                     font=ctk.CTkFont(size=24, weight="bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 12))
+
+        # Links: Kapitelliste
+        listen_frame = ctk.CTkScrollableFrame(self.frame_hilfe, width=230)
+        listen_frame.grid(row=1, column=0, sticky="nsew", padx=(8, 4),
+                          pady=(0, 8))
+        self.hilfe_kapitel_buttons = {}
+        for i, kapitel in enumerate(KAPITEL):
+            btn = ctk.CTkButton(
+                listen_frame, text=kapitel["titel"], anchor="w",
+                command=lambda k=kapitel["id"]: self._hilfe_kapitel_zeigen(k))
+            btn.grid(row=i, column=0, sticky="ew", padx=4, pady=2)
+            self.hilfe_kapitel_buttons[kapitel["id"]] = btn
+
+        # Rechts: Handbuch-Text (nur lesend). Bewusst tk.Text statt
+        # CTkTextbox: nur tk.Text erlaubt Font-Tags fuer die Formatierung
+        # (CTkTextbox verbietet sie wegen des Scalings).
+        text_frame = ctk.CTkFrame(self.frame_hilfe)
+        text_frame.grid(row=1, column=1, sticky="nsew", padx=(4, 8), pady=(0, 8))
+        text_frame.grid_rowconfigure(0, weight=1)
+        text_frame.grid_columnconfigure(0, weight=1)
+        self.hilfe_text = tk.Text(
+            text_frame, wrap="word", relief="flat", highlightthickness=0,
+            bg="#2b2b2b", fg="#dce4ee", insertbackground="#dce4ee",
+            selectbackground="#1f6aa5", padx=14, pady=12,
+            font=("Segoe UI", 13))
+        self.hilfe_text.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ctk.CTkScrollbar(text_frame, command=self.hilfe_text.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.hilfe_text.configure(yscrollcommand=scrollbar.set)
+        self.hilfe_text.tag_config(
+            "titel", font=("Segoe UI", 17, "bold"), spacing1=2, spacing3=12)
+        self.hilfe_text.tag_config(
+            "ueberschrift", font=("Segoe UI", 14, "bold"),
+            foreground="#8ab4f8", spacing1=12, spacing3=4)
+        self.hilfe_text.configure(state="disabled")
+
+    def _hilfe_kapitel_zeigen(self, kapitel_id: str):
+        """Zeigt ein Handbuch-Kapitel mit einfacher Formatierung an."""
+        kapitel = kapitel_finden(kapitel_id) or KAPITEL[0]
+        self._hilfe_aktuelles_kapitel = kapitel["id"]
+
+        self.hilfe_text.configure(state="normal")
+        self.hilfe_text.delete("1.0", "end")
+        self.hilfe_text.insert("end", kapitel["titel"] + "\n\n", "titel")
+        for zeile in kapitel["text"].strip().splitlines():
+            if zeile.startswith("## "):
+                self.hilfe_text.insert("end", zeile[3:] + "\n", "ueberschrift")
+            elif zeile.startswith("- "):
+                self.hilfe_text.insert("end", "   \u2022 " + zeile[2:] + "\n")
+            elif not zeile.strip():
+                self.hilfe_text.insert("end", "\n")
+            else:
+                self.hilfe_text.insert("end", zeile + "\n")
+        self.hilfe_text.configure(state="disabled")
+        self.hilfe_text.see("1.0")
+
+        # Aktuelles Kapitel in der Liste hervorheben
+        for kid, btn in self.hilfe_kapitel_buttons.items():
+            btn.configure(fg_color=("#3b8ed0", "#1f6aa5") if kid == kapitel["id"]
+                          else ("#3a3a3a", "#2b2b2b"))
 
     # ---------------------------------------------------------------- Info
 

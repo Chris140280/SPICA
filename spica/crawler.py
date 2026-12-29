@@ -51,7 +51,7 @@ from .config import SpicaConfig
 from .db import Datenbank
 from .grid import HimmelsRaster
 from .ratelimit import RateLimiter, RateLimiterPool
-from .catalogs.panstarrs import PanstarrsKatalog
+from .catalogs.panstarrs import PanstarrsKatalog, QuellAusfallError
 from .catalogs.simbad import SimbadKatalog
 from .catalogs.gaia import GaiaKatalog
 from .catalogs.ned import NedKatalog
@@ -76,6 +76,7 @@ STATUS_AUSSERHALB = "AUSSERHALB"  # ausserhalb PS1-Fussabdruck
 STATUS_UEBERSPRUNGEN = "UEBERSPRUNGEN"  # z. B. galaktische Ebene (Config-Filter)
 STATUS_FEHLER = "FEHLER"          # technischer Fehler, wird wiederholt
 STATUS_REFERENZ_FEHLT = "REFERENZ_FEHLT"  # kein Limit-Katalog erreichbar
+STATUS_PS1_PAUSE = "PS1_PAUSE"    # PS1-Totalausfall: Scan bricht ab, Kachel unveraendert
 
 
 class Crawler:
@@ -482,55 +483,73 @@ class Crawler:
     def _plane_kacheln(self, start: int, anzahl: int | None) -> tuple[list, dict]:
         """Bereitet die Scan-Liste vor und filtert Regionen VOR dem Dispatch.
 
-        Kacheln in gefilterten Regionen (PS1-Fussabdruck, galaktische
-        Breite, Polkappe) werden gebatcht in der DB markiert und landen
-        nicht in der Arbeitsliste - der Scan beginnt damit effektiv bei
-        der ersten nicht-gefilterten Kachel. Bereits erledigte und
-        pausierte (Backoff) Kacheln werden uebersprungen.
+        `anzahl` zaehlt ARBEITS-Kacheln, nicht rohe Kachel-IDs: Der Planer
+        laeuft ab `start` vorwaerts ueber den Himmel und sammelt offene
+        Kacheln, bis `anzahl` erreicht ist (None/0 = alle offenen bis zum
+        Himmel-Ende). Erledigte, pausierte (Backoff) und regions-gefilterte
+        Kacheln ueberspringt er dabei automatisch - der Scan springt so von
+        allein zur naechsten offenen Kachel, statt nach einem kurzen
+        ID-Fenster vorzeitig zu enden.
+
+        Gefilterte Kacheln werden gebatcht in der DB markiert und landen
+        nicht in der Arbeitsliste.
 
         Liefert (arbeitsliste, statistik-dict)."""
         cfg = self.config
-        ids = list(self.raster.kachel_ids(start, anzahl))
         stats = {"gefiltert": 0, "erledigt": 0, "pausiert": 0}
-        if not ids:
+        n_gesamt = self.raster.anzahl_kacheln
+        if start >= n_gesamt:
             return [], stats
 
-        # Bestehende Status auf einen Schlag laden (statt Queries pro Kachel)
-        vorhanden = {row["pixel_id"]: row for row in self.db.conn.execute(
-            "SELECT pixel_id, status, fehler_zaehler, zeitstempel"
-            " FROM kacheln WHERE nside = ?", (cfg.nside,))}
+        ziel = anzahl if anzahl else None  # None = alle offenen Kacheln
+        arbeit: list[int] = []
+        gefiltert: list[tuple] = []
 
-        coords = self.raster.hp.healpix_to_skycoord(np.array(ids))
-        dec = coords.dec.deg
-        gal_b = (np.abs(coords.galactic.b.deg)
-                 if cfg.min_galactic_lat is not None else None)
+        # In Chunks vorwaerts laufen und frueh stoppen, sobald genug
+        # Arbeits-Kacheln gesammelt sind (Rest bleibt fuer den naechsten Scan).
+        CHUNK = 1024
+        pos = start
+        while pos < n_gesamt and (ziel is None or len(arbeit) < ziel):
+            ende = min(pos + CHUNK, n_gesamt)
+            ids = np.arange(pos, ende)
+            vorhanden = {row["pixel_id"]: row for row in self.db.conn.execute(
+                "SELECT pixel_id, status, fehler_zaehler, zeitstempel"
+                " FROM kacheln WHERE nside = ? AND pixel_id >= ? AND pixel_id < ?",
+                (cfg.nside, int(ids[0]), int(ids[-1]) + 1))}
 
-        arbeit = []
-        gefiltert = []
-        for i, pid in enumerate(ids):
-            row = vorhanden.get(pid)
-            if row is not None:
-                if row["status"] in (STATUS_FERTIG, STATUS_AUSSERHALB,
-                                     STATUS_UEBERSPRUNGEN):
-                    stats["erledigt"] += 1
+            coords = self.raster.hp.healpix_to_skycoord(ids)
+            dec = coords.dec.deg
+            gal_b = (np.abs(coords.galactic.b.deg)
+                     if cfg.min_galactic_lat is not None else None)
+
+            for i, pid in enumerate(ids):
+                pid = int(pid)
+                row = vorhanden.get(pid)
+                if row is not None:
+                    if row["status"] in (STATUS_FERTIG, STATUS_AUSSERHALB,
+                                         STATUS_UEBERSPRUNGEN):
+                        stats["erledigt"] += 1
+                        continue
+                    if self._backoff_aktiv_fuer(row, cfg):
+                        stats["pausiert"] += 1
+                        continue
+                # Regions-Filter (Reihenfolge wie in bearbeite_kachel)
+                if dec[i] < cfg.dec_min_panstarrs:
+                    gefiltert.append((pid, STATUS_AUSSERHALB,
+                                      f"dec={dec[i]:.2f} < {cfg.dec_min_panstarrs}"))
                     continue
-                if self._backoff_aktiv_fuer(row, cfg):
-                    stats["pausiert"] += 1
+                if gal_b is not None and gal_b[i] < cfg.min_galactic_lat:
+                    gefiltert.append((pid, STATUS_UEBERSPRUNGEN,
+                                      f"|b|={gal_b[i]:.2f} < {cfg.min_galactic_lat}"))
                     continue
-            # Regions-Filter (Reihenfolge wie in bearbeite_kachel)
-            if dec[i] < cfg.dec_min_panstarrs:
-                gefiltert.append((pid, STATUS_AUSSERHALB,
-                                  f"dec={dec[i]:.2f} < {cfg.dec_min_panstarrs}"))
-                continue
-            if gal_b is not None and gal_b[i] < cfg.min_galactic_lat:
-                gefiltert.append((pid, STATUS_UEBERSPRUNGEN,
-                                  f"|b|={gal_b[i]:.2f} < {cfg.min_galactic_lat}"))
-                continue
-            if cfg.max_dec is not None and dec[i] > cfg.max_dec:
-                gefiltert.append((pid, STATUS_UEBERSPRUNGEN,
-                                  f"dec={dec[i]:.2f} > {cfg.max_dec} (Polkappe)"))
-                continue
-            arbeit.append(pid)
+                if cfg.max_dec is not None and dec[i] > cfg.max_dec:
+                    gefiltert.append((pid, STATUS_UEBERSPRUNGEN,
+                                      f"dec={dec[i]:.2f} > {cfg.max_dec} (Polkappe)"))
+                    continue
+                arbeit.append(pid)
+                if ziel is not None and len(arbeit) >= ziel:
+                    break
+            pos = ende
 
         if gefiltert:
             self.db.markiere_kacheln_batch(
@@ -560,6 +579,10 @@ class Crawler:
                 break
             try:
                 self.bearbeite_kachel(pixel_id)
+            except QuellAusfallError as e:
+                log.warning("PS1-Totalausfall erkannt (%s) - Scan bricht ab. "
+                            "Neuer Versuch nach der Pause moeglich.", str(e)[:80])
+                break
             except Exception as e:
                 log.exception("Fehler bei Kachel %d: %s", pixel_id, e)
                 self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FEHLER, str(e)[:500])
@@ -595,9 +618,14 @@ class Crawler:
         def arbeite(pid: int):
             if stop_event is not None and stop_event.is_set():
                 return pid, "STOP"
+            if not PanstarrsKatalog.verfuegbar():
+                # PS1-Totalausfall-Pause aktiv: Kachel unveraendert lassen
+                return pid, STATUS_PS1_PAUSE
             c = hole_crawler()
             try:
                 status = c.bearbeite_kachel(pid)
+            except QuellAusfallError:
+                return pid, STATUS_PS1_PAUSE
             except Exception as e:
                 log.exception("Fehler bei Kachel %d: %s", pid, e)
                 c.db.markiere_kachel(pid, cfg.nside, STATUS_FEHLER, str(e)[:500])
@@ -613,7 +641,18 @@ class Crawler:
                         f.cancel()
                     break
                 try:
-                    fut.result()
+                    _pid, status = fut.result()
+                    if status == STATUS_PS1_PAUSE:
+                        log.warning(
+                            "PS1-Totalausfall erkannt - Scan bricht ab, statt "
+                            "Kachel um Kachel in Timeouts zu laufen. Neuer "
+                            "Versuch nach der Pause (%.0f min) moeglich; "
+                            "fehlgeschlagene Kacheln werden automatisch "
+                            "nachgeholt.",
+                            cfg.ps1_wiederholung_sekunden / 60.0)
+                        for f in futures:
+                            f.cancel()
+                        break
                 except Exception as e:
                     log.error("Worker-Fehler: %s", e)
 

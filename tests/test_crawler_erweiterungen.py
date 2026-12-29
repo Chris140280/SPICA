@@ -417,7 +417,9 @@ def test_scan_parallel_ueberspringt_backoff_kacheln(tmp_path, monkeypatch):
         crawler.db.markiere_kachel(3, cfg.nside, STATUS_FEHLER, "alt")
         crawler.scan_parallel(start=0, anzahl=6, worker_anzahl=2)
         assert 3 not in versucht
-        assert sorted(versucht) == [0, 1, 2, 4, 5]
+        # anzahl zaehlt ARBEITS-Kacheln: der Planer laeuft ueber die
+        # pausierte Kachel 3 hinweg und sammelt 6 offene Kacheln.
+        assert sorted(versucht) == [0, 1, 2, 4, 5, 6]
     finally:
         crawler.db.close()
 
@@ -471,14 +473,56 @@ def test_scan_plan_erklaert_null_kacheln(tmp_path):
     """Wenn nichts zu tun ist, erklaeren die Statistiken warum."""
     cfg = SpicaConfig()
     cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.nside = 2  # kleiner Himmel: 48 Kacheln, alle erledigt
     crawler = Crawler(cfg)
     try:
-        for pid in range(5):
+        for pid in range(12 * cfg.nside * cfg.nside):
             crawler.db.markiere_kachel(pid, cfg.nside, STATUS_FERTIG, "ok")
         arbeit, stats = crawler._plane_kacheln(0, 5)
         assert arbeit == []
-        assert stats["erledigt"] == 5
+        assert stats["erledigt"] == 48
         assert stats["gefiltert"] == 0
+    finally:
+        crawler.db.close()
+
+
+def test_plane_kacheln_anzahl_zaehlt_arbeitskacheln(tmp_path):
+    """anzahl zaehlt offene Arbeits-Kacheln: der Planer laeuft ueber
+    gefilterte Kacheln hinweg, bis genug Arbeit gesammelt ist, und der
+    naechste Scan startet automatisch dahinter (Weiterspringen)."""
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.anfragen_intervall_sekunden = 0.0
+    crawler = Crawler(cfg)  # Default: max_dec = 88.0 (Polkappen-Filter an)
+    try:
+        arbeit, stats = crawler._plane_kacheln(0, 5)
+        assert len(arbeit) == 5
+        assert stats["gefiltert"] > 0  # Polkappen wurden uebersprungen
+        coords = crawler.raster.hp.healpix_to_skycoord(np.array(arbeit))
+        assert (coords.dec.deg <= cfg.max_dec).all()
+
+        # Fortsetzung ab der letzten Kachel: naechste 5, keine Ueberschneidung
+        weiter, _ = crawler._plane_kacheln(arbeit[-1] + 1, 5)
+        assert len(weiter) == 5
+        assert not set(weiter) & set(arbeit)
+    finally:
+        crawler.db.close()
+
+
+def test_plane_kacheln_null_anzahl_liefert_alle_offenen(tmp_path):
+    """anzahl=None (GUI: 0) sammelt alle offenen Kacheln bis Himmel-Ende."""
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.nside = 2  # 48 Kacheln
+    cfg.max_dec = None  # Polkappen-Filter aus
+    crawler = Crawler(cfg)
+    try:
+        arbeit, stats = crawler._plane_kacheln(0, None)
+        coords = crawler.raster.hp.healpix_to_skycoord(
+            np.arange(12 * cfg.nside * cfg.nside))
+        erwartet_offen = int((coords.dec.deg >= cfg.dec_min_panstarrs).sum())
+        assert len(arbeit) == erwartet_offen
+        assert stats["gefiltert"] == 48 - erwartet_offen
     finally:
         crawler.db.close()
 

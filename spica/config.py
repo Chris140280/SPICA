@@ -141,6 +141,11 @@ class SpicaConfig:
     retry_max_sekunden: float = 60.0
     http_timeout_sekunden: float = 120.0
     irsa_timeout_sekunden: float = 180.0  # IRSA (AllWISE/2MASS) ist langsam
+    # PS1-Totalausfall: nach so vielen Fehlschlaegen in Folge pausiert der
+    # PS1-Client (und der Scan bricht ab, statt Kachel um Kachel in
+    # Timeouts zu laufen); nach der Wiederholzeit wird erneut geprueft.
+    ps1_ausfall_schwelle: int = 3
+    ps1_wiederholung_sekunden: float = 1800.0
 
     # --- Himmelsfilter ---
     # Kacheln mit |b| unter dieser galaktischen Breite ueberspringen
@@ -207,10 +212,16 @@ class SpicaConfig:
     alert_radius_arcsec: float = 5.0
 
     # --- SIMBAD (Momentan haeufig gestoert; Mirror-Failover eingebaut) ---
+    # Reihenfolge = Probe-Reihenfolge. Stand 12/2026: CDS (Strasbourg) nach
+    # Sicherheitsvorfall offline (404), simbad.harvard.edu beantwortet
+    # volle Abfragen mit "TAP service too busy"; simbad.cfa.harvard.edu
+    # (Harvard/CfA) und IDIA laufen. Die Reihenfolge ist nur ein Default
+    # und kann in der Config angepasst werden.
     simbad_server: list = field(default_factory=lambda: [
-        "simbad.cds.unistra.fr",
-        "simbad.harvard.edu",
+        "simbad.cfa.harvard.edu",
         "simbad.idia.ac.za",
+        "simbad.harvard.edu",
+        "simbad.cds.unistra.fr",
     ])
     simbad_probe_timeout_sekunden: float = 15.0
     simbad_wiederholung_sekunden: float = 1800.0  # nach Totalausfall erst spaeter erneut pruefen

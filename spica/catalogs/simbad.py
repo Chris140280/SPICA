@@ -1,12 +1,17 @@
-"""SIMBAD-Client mit Mirror-Failover und Verfügbarkeits-Cache.
+"""SIMBAD-Client mit Mirror-Failover und Verfuegbarkeits-Cache.
 
-Hintergrund: Der SIMBAD-Hauptserver (CDS Straßburg) ist seit Dezember 2026
+Hintergrund: Der SIMBAD-Hauptserver (CDS Strassburg) ist seit Dezember 2026
 wegen eines Sicherheitsvorfalls offline (HTTP 404 auf allen TAP-Endpunkten).
-Die Mirrors (Harvard, IDIA) sind teilweise überlastet. Dieser Client
+Die Mirrors sind teilweise ueberlastet (simbad.harvard.edu beantwortet volle
+Abfragen derzeit mit "TAP service too busy", waehrend simbad.cfa.harvard.edu
+denselben Abfragen bedient). Dieser Client
+- registriert konfigurierte Mirror bei astroquery (dessen Server-Liste
+  fest validiert wird),
 - prueft der Reihe nach alle konfigurierten Server (capabilities-Endpunkt),
 - merkt sich den funktionierenden Server,
-- und pausiert nach einem Totalausfall, statt bei jeder Kachel erneut
-  Timeouts abzuwarten.
+- wechselt bei Abfragefehlern sofort auf den naechsten Mirror, statt
+  SIMBAD nach einem Einzelfehler fuer 30 min komplett zu pausieren,
+- und pausiert erst nach einem Totalausfall aller Mirror.
 """
 
 #
@@ -32,7 +37,7 @@ import requests
 import astropy.units as u
 from astropy.coordinates import SkyCoord
 from astropy.table import Table
-from astroquery.simbad import Simbad
+from astroquery.simbad import Simbad, conf as simbad_conf
 from tenacity import retry, stop_after_attempt, wait_exponential
 import logging
 
@@ -49,6 +54,7 @@ class SimbadKatalog:
         self.aktiver_server: str | None = None
         self._client: Simbad | None = None
         self._naechster_versuch: float = 0.0  # UNIX-Zeit; bis dahin nicht erneut pruefen
+        self._gestoert: set[str] = set()  # in dieser Instanz ausgefallene Mirror
 
     @property
     def host(self) -> str:
@@ -56,6 +62,17 @@ class SimbadKatalog:
         return self.aktiver_server or self.config.simbad_server[0]
 
     # --- Verfuegbarkeit ---------------------------------------------------
+
+    @staticmethod
+    def _registriere_bei_astroquery(server: str):
+        """Tragt einen Mirror in astroquerys feste Server-Liste ein.
+
+        astroquery validiert `simbad_server` gegen `conf.servers_list` und
+        wirft sonst einen ValueError. Zusaetzliche Mirror (z. B.
+        simbad.cfa.harvard.edu) werden deshalb zur Laufzeit nachgetragen.
+        """
+        if server not in simbad_conf.servers_list:
+            simbad_conf.servers_list.append(server)
 
     def _server_antwortet(self, server: str) -> bool:
         url = f"https://{server}/simbad/sim-tap/capabilities"
@@ -66,29 +83,56 @@ class SimbadKatalog:
             return False
 
     def _finde_server(self) -> str | None:
+        """Erster erreichbarer Mirror, der nicht als gestoert markiert ist."""
         for server in self.config.simbad_server:
+            if server in self._gestoert:
+                continue
             if self._server_antwortet(server):
                 return server
         return None
+
+    def _aktivieren(self, server: str):
+        self._registriere_bei_astroquery(server)
+        self.aktiver_server = server
+        self._client = Simbad(simbad_server=server)
 
     def verfuegbar(self) -> bool:
         """True, wenn ein SIMBAD-Server erreichbar ist (mit Cache)."""
         if self.aktiver_server is not None:
             return True
-        if time.time() < self._naechster_versuch:
+        jetzt = time.time()
+        if jetzt < self._naechster_versuch:
             return False
+        if self._naechster_versuch > 0:
+            # Pause nach Totalausfall ist abgelaufen: Markierungen
+            # zuruecksetzen, damit alle Mirror erneut geprueft werden.
+            self._gestoert.clear()
+            self._naechster_versuch = 0.0
         server = self._finde_server()
         if server is None:
-            self._naechster_versuch = time.time() + self.config.simbad_wiederholung_sekunden
+            self._naechster_versuch = jetzt + self.config.simbad_wiederholung_sekunden
             return False
-        self.aktiver_server = server
-        self._client = Simbad(simbad_server=server)
+        self._aktivieren(server)
         return True
+
+    def _als_gestoert_markieren(self, server: str):
+        """Markiert einen Mirror als ausgefallen (fuer diese Instanz)."""
+        self._gestoert.add(server)
+        if self.aktiver_server == server:
+            self.aktiver_server = None
+            self._client = None
 
     # --- Abfrage ----------------------------------------------------------
 
     def abfrage(self, coord: SkyCoord, radius) -> tuple[Table | None, bool]:
-        """Liefert (Tabelle, ok). ok=False bedeutet: SIMBAD war nicht erreichbar."""
+        """Liefert (Tabelle, ok). ok=False bedeutet: kein Mirror erreichbar.
+
+        Schlaegt die Abfrage auf einem Mirror fehl (z. B. "TAP service too
+        busy" oder Timeout), wird dieser als gestoert markieren und sofort
+        der naechste konfigurierte Mirror versucht. Erst wenn alle Mirror
+        erschöpft sind, pausiert der Client
+        (simbad_wiederholung_sekunden).
+        """
         if not self.verfuegbar():
             return None, False
 
@@ -102,19 +146,23 @@ class SimbadKatalog:
         def _query():
             return self._client.query_region(coord, radius=radius)
 
-        try:
-            tabelle = _query()
-        except Exception as e:
-            log.warning("SIMBAD-Abfrage fehlgeschlagen: %s", e)
-            # Server zwischendurch ausgefallen -> als nicht verfuegbar markieren
-            self.aktiver_server = None
-            self._client = None
-            self._naechster_versuch = time.time() + self.config.simbad_wiederholung_sekunden
-            return None, False
+        while True:
+            server = self.aktiver_server
+            try:
+                tabelle = _query()
+            except Exception as e:
+                log.warning("SIMBAD-Abfrage auf %s fehlgeschlagen: %s",
+                            server, str(e)[:120])
+                self._als_gestoert_markieren(server)
+                if not self.verfuegbar():
+                    log.warning("SIMBAD: alle Mirror erschöpft, pausiere.")
+                    return None, False
+                log.info("SIMBAD-Failover auf %s", self.aktiver_server)
+                continue
 
-        if tabelle is None or len(tabelle) == 0:
-            return None, True
-        return tabelle, True
+            if tabelle is None or len(tabelle) == 0:
+                return None, True
+            return tabelle, True
 
     @staticmethod
     def skycoord(tabelle: Table) -> SkyCoord:

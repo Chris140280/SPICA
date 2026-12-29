@@ -253,7 +253,7 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `nutze_alertstreams` / `alerce_aktiv` / `fink_aktiv` | False / True / True | ZTF Alert-Stream-Check (ALeRCE/Fink), experimentell |
 | `max_cutouts_pro_lauf` | 0 | Cutouts pro Kachel während des Scans (0 = aus; Bilder auf Abruf via `cutouts`) |
 | `pause_sekunden` | 3.0 | Pause zwischen Kacheln (Server schonen) |
-| `simbad_server` | CDS, Harvard, IDIA | Mirror-Reihenfolge für SIMBAD |
+| `simbad_server` | CfA/Harvard, IDIA, Harvard, CDS | Mirror-Reihenfolge für SIMBAD (Failover bei Ausfall/Überlast) |
 | `update_check_aktiv` | True | Beim Start automatisch nach neuen Versionen suchen (GitHub) |
 | `update_auto_install_aktiv` | True | Dialog: Update herunterladen + automatisch installieren (nur installierte EXE) |
 | `backup_bei_start` / `backup_max_anzahl` | True / 10 | Automatisches DB-Backup beim Start mit Rotation |
@@ -339,12 +339,45 @@ data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
   bis max. 7 Tage) und werden in dieser Zeit nicht erneut versucht; Erfolg
   setzt den Zähler zurück. Bei anhaltenden Archive-Störungen (z. B. MAST-504s)
   drosselt das adaptive Rate-Limit den betroffenen Host zusätzlich automatisch.
+- **SIMBAD-Mirror:** CDS Straßburg ist seit 12/2026 offline (Sicherheitsvorfall),
+  die Mirror sind wechselnd überlastet („TAP service too busy"). Der Client
+  registriert konfigurierte Mirror zur Laufzeit bei astroquery, prüft der
+  Reihe nach alle Server und wechselt bei Abfragefehlern **sofort** auf den
+  nächsten Mirror — pausiert wird erst, wenn alle Mirror erschöpft sind
+  (danach 30 min, dann erneuter Probe aller Server). Der **SIMBAD-Button**
+  im Kandidatenfenster nutzt für die Websuche (sim-coo-CGI) den
+  IDIA-Mirror — die Harvard-Hosts bedienen nur TAP, das Web-CGI hängt dort.
+- **PS1-Totalausfall-Erkennung:** Der MAST-Katalog ist zeitweise überlastet
+  und beantwortet Abfragen phasenweise mit 500/504. Nach `ps1_ausfall_schwelle`
+  (Default 3) **aufeinanderfolgenden** Fehlschlägen pausiert der
+  PS1-Client für `ps1_wiederholung_sekunden` (Default 30 min) und der
+  Scan **bricht mit klarer Meldung ab**, statt Kachel um Kachel in
+  Timeouts zu laufen; laufende Kacheln werden dabei nicht als FEHLER
+  markiert. Erfolge setzen den Zähler zurück (bei flappendem Server
+  läuft der Scan einfach weiter). Nach der Pause ist ein Neustart
+  möglich; fehlgeschlagene Kacheln werden über den Fehler-Backoff
+  automatisch nachgeholt. **DR3 existiert auf MAST nicht** — die API
+  akzeptiert nur `dr1`/`dr2` (422 enum error), DR2 ist das neueste
+  Release.
+- **Hilfe-Bereich mit Handbuch:** Eigener Reiter „Hilfe“ in der Sidebar
+  mit 13 Kapiteln (Einführung, Erste Schritte, Dashboard, Scan,
+  Kandidaten, Katalogabgleich, Online-Info, Variabilität, Export,
+  Backup, Updates, Konfiguration, Fehlerbehebung). Links die
+  Kapitelliste, rechts der formatierte Handbuch-Text (Titel,
+  Abschnittsüberschriften, Aufzählungen); das zuletzt gelesene Kapitel
+  bleibt beim Tab-Wechsel erhalten. Die Inhalte liegen GUI-unabhängig
+  in `spica/hilfe.py` und sind per Tests auf Struktur, Vollständigkeit
+  und gültige Kapitelverweise geprüft.
 - **Scan-Vorfilter:** Regions-Filter (PS1-Fussabdruck, galaktische Breite,
   Polkappe) werden schon beim Aufbau der Kachelliste angewendet — gefilterte
   Kacheln werden gebatcht in der DB markiert und nie an Worker dispatcht.
-  Der Scan beginnt damit effektiv bei der ersten nicht-gefilterten Kachel,
-  und der Scan-Plan loggt verständlich, warum ggf. 0 Kacheln zu bearbeiten
-  sind (gefiltert / erledigt / pausiert).
+  **`Anzahl` zaehlt dabei Arbeits-Kacheln, nicht rohe IDs:** Der Planer
+  laeuft ab der Start-Kachel vorwaerts und ueberspringt erledigte,
+  pausierte und gefilterte Kacheln automatisch, bis genug offene Arbeit
+  gesammelt ist — der Scan springt so von allein zur naechsten offenen
+  Kachel, statt nach einem kurzen ID-Fenster vorzeitig zu enden.
+  `Anzahl = 0` (GUI) sammelt alle offenen Kacheln bis zum Himmel-Ende
+  (kontinuierlicher Betrieb bis zum Stop).
 - **Auto-Update:** Bei neuer Version fragt ein Dialog, ob das Setup
   heruntergeladen und installiert werden soll. Der Download wird per
   SHA256 gegen den Release-Digest verifiziert (ohne Prüfsumme kein
@@ -353,3 +386,13 @@ data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
   UAC-Bestätigung) und startet SPICA danach ohne Admin-Rechte neu.
   Abschaltbar über `update_auto_install_aktiv`; im Dev-Betrieb
   (nicht gefroren) erscheint weiterhin nur der Browser-Link.
+- **Scan-Animation im Dashboard:** Rechts neben dem Live-Log (jetzt
+  halbe Breite, links verankert) zeigt eine Himmelskarte (equirektangular,
+  RA 0–360°, DEC +90..−90°) den Status aller HEALPix-Kacheln: grün =
+  fertig, rot = Fehler, grau = übersprungen/außerhalb, orange = Kacheln
+  mit aktiven Kandidaten, dunkel = noch offen. Die PS1-Fußabdruck-Grenze
+  (DEC > −30°) und ein RA/Dec-Gitter (alle 30°) sind von Anfang an
+  sichtbar; Kandidaten-Kacheln tragen **pulsierende orange Marker**,
+  die auch im Leerlauf laufen. Während ein Scan läuft, zieht zusätzlich
+  ein Radar-Sweep über die Karte; die Status werden alle 2 s aus der DB
+  nachgeladen (Rendering in `spica/scanmap.py`, ohne GUI testbar).

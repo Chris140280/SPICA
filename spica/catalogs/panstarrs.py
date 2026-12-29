@@ -26,6 +26,10 @@ angewendet - das reduziert die uebertragene Datenmenge massiv.
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import logging
+import threading
+import time
+
 import numpy as np
 import astropy.units as u
 from astropy.coordinates import SkyCoord
@@ -35,6 +39,17 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 from ..config import SpicaConfig
 from .common import spalte_als_floats, skycoord_aus_spalten
+
+log = logging.getLogger("spica")
+
+
+class QuellAusfallError(Exception):
+    """Der Katalog-Quellserver ist in einer erkannten Totalausfall-Pause.
+
+    Wird geworfen, statt erneut ein Timeout abzuwarten; der Crawler
+    bricht darauf den Scan-Lauf ab, ohne die Kachel als FEHLER zu
+    markieren (es ist nicht die Kachel schuld, sondern der Server).
+    """
 
 # Nur die benoetigten Spalten uebertragen (reduziert Datenmenge massiv)
 SPALTEN = [
@@ -60,8 +75,45 @@ FILTER_ID_BAND = {1: "g", 2: "r", 3: "i", 4: "z", 5: "y"}
 class PanstarrsKatalog:
     host = "catalogs.mast.stsci.edu"  # fuer pro-Host-Rate-Limiting
 
+    # --- Totalausfall-Erkennung (klassenweit, alle Worker teilen den Zustand) ---
+    _ausfall_zaehler: int = 0      # aufeinanderfolgende fehlgeschlagene Abfragen
+    _pausiert_bis: float = 0.0     # UNIX-Zeit; bis dahin gilt der Quell als down
+    _status_lock = threading.Lock()
+
     def __init__(self, config: SpicaConfig):
         self.config = config
+
+    # --- Ausfall-Status -----------------------------------------------------
+
+    @classmethod
+    def verfuegbar(cls) -> bool:
+        """False, waehrend eine erkannte Totalausfall-Pause aktiv ist."""
+        with cls._status_lock:
+            return time.time() >= cls._pausiert_bis
+
+    @classmethod
+    def _registriere_erfolg(cls):
+        with cls._status_lock:
+            cls._ausfall_zaehler = 0
+
+    @classmethod
+    def _registriere_fehlschlag(cls, cfg: SpicaConfig) -> bool:
+        """Zaehlt einen Fehlschlag. True, wenn dadurch eine Pause aktiviert
+        wurde (Schwelle erreicht)."""
+        with cls._status_lock:
+            cls._ausfall_zaehler += 1
+            if cls._ausfall_zaehler >= cfg.ps1_ausfall_schwelle:
+                cls._pausiert_bis = time.time() + cfg.ps1_wiederholung_sekunden
+                cls._ausfall_zaehler = 0
+                return True
+            return False
+
+    @classmethod
+    def reset_ausfall_status(cls):
+        """Setzt den Ausfall-Zustand zurueck (fuer Tests)."""
+        with cls._status_lock:
+            cls._ausfall_zaehler = 0
+            cls._pausiert_bis = 0.0
 
     def _retry_deco(self):
         cfg = self.config
@@ -74,8 +126,16 @@ class PanstarrsKatalog:
 
     def abfrage(self, coord: SkyCoord, radius) -> Table | None:
         """Kegelsuche im PS1-MeanObject-Katalog mit serverseitigem
-        nDetections-Filter. None bei leerem Ergebnis."""
+        nDetections-Filter. None bei leerem Ergebnis.
+
+        Wirft QuellAusfallError, wenn eine Totalausfall-Pause aktiv ist;
+        Fehlschlaege werden gezaehlt und loesen nach der Schwelle eine
+        Pause aus (Scan bricht dann ab, statt weiter Timeouts zu sammeln).
+        """
         cfg = self.config
+        if not self.verfuegbar():
+            raise QuellAusfallError(
+                "PS1-Katalog in Totalausfall-Pause (Server nicht erreichbar)")
 
         @self._retry_deco()
         def _query():
@@ -85,15 +145,30 @@ class PanstarrsKatalog:
                 nDetections=[("gte", cfg.min_detections)],
             )
 
-        return _query()
+        try:
+            tabelle = _query()
+        except Exception as e:
+            if self._registriere_fehlschlag(cfg):
+                log.warning(
+                    "PS1-Katalog: %d Fehlschlaege in Folge (zuletzt: %s) - "
+                    "Pause fuer %.0f min, Scan bricht ab.",
+                    cfg.ps1_ausfall_schwelle, str(e)[:80],
+                    cfg.ps1_wiederholung_sekunden / 60.0)
+            raise
+        self._registriere_erfolg()
+        return tabelle
 
     def detektionen_fuer_obj(self, obj_id: str, coord: SkyCoord,
                              suchradius_bogensekunden: float = 3.0) -> Table | None:
         """Einzelmessungen (Epochen) eines Objekts aus der Detection-Tabelle.
 
         Kegelsuche um die Position, clientseitig auf die objID gefiltert.
+        Wirft QuellAusfallError waehrend einer Totalausfall-Pause.
         """
         cfg = self.config
+        if not self.verfuegbar():
+            raise QuellAusfallError(
+                "PS1-Katalog in Totalausfall-Pause (Server nicht erreichbar)")
 
         @self._retry_deco()
         def _query():

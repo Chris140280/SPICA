@@ -43,7 +43,10 @@ def browser_links(ra_deg: float, dec_deg: float) -> dict[str, str]:
     dec_str = f"{dec_deg:.6f}"
     return {
         "SIMBAD": (
-            "https://simbad.cds.unistra.fr/simbad/sim-coo"
+            # IDIA-Mirror: CDS (Strasbourg) ist seit 12/2026 offline und die
+            # Harvard-Hosts bedienen das sim-coo-CGI nicht zuverlaessig
+            # (Timeout) - IDIA liefert die Websuche korrekt aus.
+            "https://simbad.idia.ac.za/simbad/sim-coo"
             f"?Coord={ra_str}%20{dec_str}&Radius=2&Radius.unit=arcmin"
         ),
         "NED": (
