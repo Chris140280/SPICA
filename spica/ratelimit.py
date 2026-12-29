@@ -42,33 +42,67 @@ class RateLimiter:
                 time.sleep(warten)
             self._letzte_anfrage = time.monotonic()
 
+    def verlange(self, faktor: float, maximum: float):
+        """Vergroessert das Intervall (bei Serverfehlern des Hosts)."""
+        with self._lock:
+            self.intervall = min(self.intervall * faktor, maximum)
+
+    def erhole(self, basis: float, faktor: float):
+        """Naehert das Intervall bei Erfolg wieder der Basis an."""
+        with self._lock:
+            if self.intervall > basis:
+                self.intervall = max(basis, basis + (self.intervall - basis) * faktor)
+
 
 class RateLimiterPool:
-    """Pro-Host-Ratenbegrenzer (thread-sicher).
+    """Pro-Host-Ratenbegrenzer (thread-sicher), optional adaptiv.
 
     Jeder Zielhost bekommt einen eigenen RateLimiter - Anfragen an
     verschiedene Archive duerfen parallel laufen, Anfragen an denselben
     Host werden serialisiert. Das ermoeglicht parallele Katalog-Abfragen
     pro Kachel, ohne die Archive zu fluten.
+
+    Bei `adaptiv=True` meldet der Crawler Serverfehler (5xx, Timeout,
+    Verbindungsabbruch) und Erfolge zurueck: Nach Fehlern verdoppelt sich
+    das Intervall des Hosts (bis `max_intervall`), nach Erfolgen naehert
+    es sich wieder der Basis an. So drosselt SPICA Archive in
+    Stoerungsphasen automatisch, statt mit voller Rate weiterzufragen.
     """
 
-    def __init__(self, intervall_sekunden: float):
-        self.intervall = max(0.0, intervall_sekunden)
+    FEHLER_FAKTOR = 2.0    # Intervall-Verdopplung pro gemeldetem Fehler
+    ERHOLUNG_FAKTOR = 0.8  # Restabstand zur Basis nach einem Erfolg
+
+    def __init__(self, intervall_sekunden: float, adaptiv: bool = True,
+                 max_intervall: float = 60.0):
+        self.basis = max(0.0, intervall_sekunden)
+        self.adaptiv = adaptiv
+        self.max_intervall = max(self.basis, max_intervall)
         self._limiters: dict[str, RateLimiter] = {}
         self._lock = threading.Lock()
 
-    def warte_fuer(self, host: str):
-        """Blockiert, bis der naechste Slot fuer `host` frei ist."""
+    def _limiter_fuer(self, host: str) -> RateLimiter:
         with self._lock:
             limiter = self._limiters.get(host)
             if limiter is None:
-                limiter = self._limiters[host] = RateLimiter(self.intervall)
-        limiter.warte()
+                limiter = self._limiters[host] = RateLimiter(self.basis)
+            return limiter
+
+    def warte_fuer(self, host: str):
+        """Blockiert, bis der naechste Slot fuer `host` frei ist."""
+        self._limiter_fuer(host).warte()
 
     def warte(self):
         """Fallback ohne Host-Angabe: globaler Slot ueber alle Hosts."""
-        with self._lock:
-            limiter = self._limiters.get("*")
-            if limiter is None:
-                limiter = self._limiters["*"] = RateLimiter(self.intervall)
-        limiter.warte()
+        self._limiter_fuer("*").warte()
+
+    def melde_fehler(self, host: str, exception: Exception | None = None):
+        """Verlangsamt den Host nach einem Serverfehler."""
+        if not self.adaptiv:
+            return
+        self._limiter_fuer(host).verlange(self.FEHLER_FAKTOR, self.max_intervall)
+
+    def melde_erfolg(self, host: str):
+        """Naehert das Intervall des Hosts bei Erfolg wieder der Basis an."""
+        if not self.adaptiv:
+            return
+        self._limiter_fuer(host).erhole(self.basis, self.ERHOLUNG_FAKTOR)

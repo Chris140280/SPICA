@@ -119,6 +119,16 @@ class SpicaConfig:
     # verschiedene Archive duerfen parallel angefragt werden)
     anfragen_intervall_sekunden: float = 1.0
     parallele_katalog_abfragen: bool = True  # Referenzkataloge einer Kachel parallel abfragen
+    # Adaptives Rate-Limit: bei Serverfehlern (5xx, Timeout, Abbruch) wird das
+    # Intervall des betroffenen Hosts verdoppelt (bis max), bei Erfolg naehert
+    # es sich wieder der Basis an. Schont Archive in Stoerungsphasen.
+    adaptives_rate_limit: bool = True
+    rate_limit_max_sekunden: float = 60.0  # Obergrenze des adaptiven Intervalls
+    # Fehler-Backoff ueber Scan-Laeufe hinweg: Kacheln mit mindestens so vielen
+    # Fehlschlaegen pausieren, die Wartezeit verdoppelt sich pro weiterem Fehler.
+    fehler_backoff_schwelle: int = 3
+    fehler_backoff_basis_sekunden: float = 3600.0  # 1 h nach dem 3. Fehler
+    fehler_backoff_max_sekunden: float = 7 * 24 * 3600.0  # max. 7 Tage
 
     # --- Variabilitaet (PS1-Detection-Tabelle) ---
     variabilitaet_schwelle_mag: float = 0.3  # Std-Abweichung ueber Epochen
@@ -136,6 +146,10 @@ class SpicaConfig:
     # Kacheln mit |b| unter dieser galaktischen Breite ueberspringen
     # (Sternendichte/Crowding in der Milchstrasse; None = Filter aus)
     min_galactic_lat: float | None = None
+    # Noerdliche Polkappe ueberspringen: Kacheln mit dec ueber diesem Wert
+    # (viel PS1-Datenmenge, astronomisch wenig ergiebig; None = Filter aus).
+    # Die Südpolkappe ist durch den PS1-Fussabdruck (dec > -30) schon abgedeckt.
+    max_dec: float | None = 88.0
 
     # --- Eigenbewegungs-Korrektur ---
     # Gaia-Positionen (Epoche 2016.0) werden mit pmra/pmdec auf die mittlere

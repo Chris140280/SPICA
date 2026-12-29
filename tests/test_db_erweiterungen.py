@@ -107,3 +107,54 @@ def test_statistik_enthaelt_neue_schluessel(tmp_path):
         assert db.statistik()["kandidaten_aktiv_alerts"] == 1
     finally:
         db.close()
+
+
+def test_fehler_zaehler_zaehlt_und_resettet(tmp_path):
+    db = _db(tmp_path)
+    try:
+        db.markiere_kachel(1, 64, "FEHLER", "504")
+        db.markiere_kachel(1, 64, "FEHLER", "504")
+        row = db.kachel_status(1, 64)
+        assert row["fehler_zaehler"] == 2
+        # Erfolg setzt den Zaehler zurueck
+        db.markiere_kachel(1, 64, "FERTIG", "ok")
+        row = db.kachel_status(1, 64)
+        assert row["fehler_zaehler"] == 0
+        # Neuer Fehler nach Erfolg zaehlt wieder ab 1
+        db.markiere_kachel(1, 64, "FEHLER", "timeout")
+        assert db.kachel_status(1, 64)["fehler_zaehler"] == 1
+    finally:
+        db.close()
+
+
+def test_migration_zieht_fehler_zaehler_bei_altdb_nach(tmp_path):
+    pfad = tmp_path / "alt.db"
+    conn = sqlite3.connect(str(pfad))
+    conn.execute("""CREATE TABLE kacheln (
+        pixel_id INTEGER PRIMARY KEY, nside INTEGER NOT NULL,
+        status TEXT NOT NULL, nachricht TEXT NOT NULL DEFAULT '',
+        simbad_geprueft INTEGER NOT NULL DEFAULT 0,
+        zeitstempel TEXT NOT NULL DEFAULT (datetime('now')))""")
+    conn.execute("""CREATE TABLE kandidaten (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        obj_id TEXT NOT NULL UNIQUE,
+        ra REAL NOT NULL, dec REAL NOT NULL,
+        mag_g REAL, mag_r REAL, mag_i REAL,
+        verworfen INTEGER NOT NULL DEFAULT 0,
+        simbad_geprueft INTEGER NOT NULL DEFAULT 0,
+        gaia_geprueft INTEGER NOT NULL DEFAULT 0,
+        ned_geprueft INTEGER NOT NULL DEFAULT 0,
+        mensch_status TEXT NOT NULL DEFAULT 'offen')""")
+    conn.commit()
+    conn.close()
+
+    db = Datenbank(str(pfad))
+    try:
+        spalten = {row["name"] for row in db.conn.execute(
+            "PRAGMA table_info(kacheln)")}
+        assert "fehler_zaehler" in spalten
+        # bestehender Eintrag bleibt lesbar, Zaehler startet bei 0
+        db.markiere_kachel(7, 64, "FEHLER", "alt")
+        assert db.kachel_status(7, 64)["fehler_zaehler"] == 1
+    finally:
+        db.close()

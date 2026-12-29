@@ -41,6 +41,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 
 import numpy as np
 import astropy.units as u
@@ -82,7 +83,10 @@ class Crawler:
         self.config = config
         self.db = Datenbank(config.datenbank_pfad)
         self.raster = HimmelsRaster(config.nside, config.suchradius_faktor)
-        self.rate_limiter = rate_limiter or RateLimiterPool(config.anfragen_intervall_sekunden)
+        self.rate_limiter = rate_limiter or RateLimiterPool(
+            config.anfragen_intervall_sekunden,
+            adaptiv=config.adaptives_rate_limit,
+            max_intervall=config.rate_limit_max_sekunden)
         self.panstarrs = PanstarrsKatalog(config)
         self.simbad = SimbadKatalog(config)
         self.gaia = GaiaKatalog(config)
@@ -103,14 +107,32 @@ class Crawler:
 
     def _anfrage(self, fn, *args, **kwargs):
         """Netz-Anfrage mit Rate-Limit (pro Host, wenn der Aufruf ein
-        Katalog-Client mit `host`-Attribut ist)."""
+        Katalog-Client mit `host`-Attribut ist).
+
+        Bei adaptivem Rate-Limit wird dem Pool ausserdem gemeldet, ob die
+        Anfrage erfolgreich war (Rueckgabe-Muster der Clients) oder an
+        einem Serverfehler scheiterte (Exception) - der Pool verlangsamt
+        den Host dann bzw. erholt sich wieder."""
         ziel = getattr(fn, "__self__", None)
         host = getattr(ziel, "host", None)
-        if host and hasattr(self.rate_limiter, "warte_fuer"):
-            self.rate_limiter.warte_fuer(host)
+        limiter = self.rate_limiter
+        adaptiv = host and hasattr(limiter, "melde_fehler")
+        if host and hasattr(limiter, "warte_fuer"):
+            limiter.warte_fuer(host)
         else:
-            self.rate_limiter.warte()
-        return fn(*args, **kwargs)
+            limiter.warte()
+        try:
+            ergebnis = fn(*args, **kwargs)
+        except Exception as e:
+            if adaptiv:
+                limiter.melde_fehler(host, e)
+            raise
+        if adaptiv:
+            if _ist_fehler_ergebnis(ergebnis):
+                limiter.melde_fehler(host)
+            else:
+                limiter.melde_erfolg(host)
+        return ergebnis
 
     # --- Eine Kachel bearbeiten ------------------------------------------
 
@@ -205,6 +227,13 @@ class Crawler:
             self.db.markiere_kachel(
                 pixel_id, cfg.nside, STATUS_UEBERSPRUNGEN,
                 f"|b|={abs(coord.galactic.b.deg):.2f} < {cfg.min_galactic_lat}")
+            return STATUS_UEBERSPRUNGEN
+
+        if (cfg.max_dec is not None
+                and self.raster.ueber_polkappe(coord, cfg.max_dec)):
+            self.db.markiere_kachel(
+                pixel_id, cfg.nside, STATUS_UEBERSPRUNGEN,
+                f"dec={coord.dec.deg:.2f} > {cfg.max_dec} (Polkappe)")
             return STATUS_UEBERSPRUNGEN
 
         log.info("Kachel %d (RA %.2f, DEC %.2f)", pixel_id, coord.ra.deg, coord.dec.deg)
@@ -418,6 +447,34 @@ class Crawler:
                 and vorhanden["status"] in (STATUS_FERTIG, STATUS_AUSSERHALB,
                                             STATUS_UEBERSPRUNGEN))
 
+    def _kachel_backoff_aktiv(self, pixel_id: int) -> bool:
+        """True, wenn die Kachel wegen wiederholter Fehlschlaege pausiert.
+
+        Ab `fehler_backoff_schwelle` Fehlschlaegen wartet die Kachel
+        `fehler_backoff_basis_sekunden * 2^(fehler - schwelle)` (gedeckelt
+        auf `fehler_backoff_max_sekunden`), gemessen ab dem letzten
+        Fehlschlag (zeitstempel der Kachel-Zeile). Verhindert, dass
+        persistent gestörte Kacheln bei jedem Scan-Lauf sofort wieder
+        den (ohnehin überlasteten) Server belasten."""
+        cfg = self.config
+        vorhanden = self.db.kachel_status(pixel_id, cfg.nside)
+        if vorhanden is None or vorhanden["status"] != STATUS_FEHLER:
+            return False
+        zaehler = vorhanden["fehler_zaehler"] if "fehler_zaehler" in vorhanden.keys() else 0
+        if zaehler < cfg.fehler_backoff_schwelle:
+            return False
+        exponent = zaehler - cfg.fehler_backoff_schwelle
+        warten = min(cfg.fehler_backoff_basis_sekunden * (2.0 ** exponent),
+                     cfg.fehler_backoff_max_sekunden)
+        try:
+            zuletzt = datetime.strptime(
+                vorhanden["zeitstempel"], "%Y-%m-%d %H:%M:%S"
+            ).replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            return False
+        vergangen = (datetime.now(timezone.utc) - zuletzt).total_seconds()
+        return vergangen < warten
+
     def scan(self, start: int = 0, anzahl: int | None = None, stop_event=None):
         """Serieller Scan (worker_anzahl=1)."""
         cfg = self.config
@@ -427,6 +484,10 @@ class Crawler:
                 break
             if self._kachel_erledigt(pixel_id):
                 log.info("Kachel %d bereits erledigt - uebersprungen.", pixel_id)
+                continue
+            if self._kachel_backoff_aktiv(pixel_id):
+                log.info("Kachel %d pausiert (Fehler-Backoff) - uebersprungen.",
+                         pixel_id)
                 continue
             try:
                 self.bearbeite_kachel(pixel_id)
@@ -443,12 +504,24 @@ class Crawler:
         if worker == 1:
             return self.scan(start, anzahl, stop_event)
 
-        kacheln = [pid for pid in self.raster.kachel_ids(start, anzahl)
-                   if not self._kachel_erledigt(pid)]
+        kacheln = []
+        pausiert = 0
+        for pid in self.raster.kachel_ids(start, anzahl):
+            if self._kachel_erledigt(pid):
+                continue
+            if self._kachel_backoff_aktiv(pid):
+                pausiert += 1
+                continue
+            kacheln.append(pid)
+        if pausiert:
+            log.info("%d Kacheln pausieren wegen Fehler-Backoff.", pausiert)
         log.info("Paralleler Scan: %d Kacheln auf %d Worker verteilt.",
                  len(kacheln), worker)
 
-        limiter = RateLimiterPool(cfg.anfragen_intervall_sekunden)
+        limiter = RateLimiterPool(
+            cfg.anfragen_intervall_sekunden,
+            adaptiv=cfg.adaptives_rate_limit,
+            max_intervall=cfg.rate_limit_max_sekunden)
         local = threading.local()
         crawler_liste = []
         crawler_lock = threading.Lock()
@@ -749,6 +822,19 @@ class Crawler:
             else:
                 log.warning("Cutout fehlgeschlagen fuer %s", row["obj_id"])
         return erfolg
+
+
+def _ist_fehler_ergebnis(ergebnis) -> bool:
+    """Erkennt die Rueckgabe-Muster der Katalog-Clients als Fehler:
+    (tabelle, ok[, ...]) mit ok=False oder ein einzelnes False
+    (z. B. Cutout-Download). None/Tabellen gelten als Erfolg
+    (leeres Ergebnis ist kein Serverfehler)."""
+    if isinstance(ergebnis, bool):
+        return not ergebnis
+    if (isinstance(ergebnis, tuple) and len(ergebnis) >= 2
+            and isinstance(ergebnis[1], bool)):
+        return not ergebnis[1]
+    return False
 
 
 def _or_none(wert):

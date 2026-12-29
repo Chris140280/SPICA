@@ -11,7 +11,8 @@ from astropy.table import Table
 from spica.config import SpicaConfig
 from spica.ratelimit import RateLimiter, RateLimiterPool
 from spica.tapmatch import GaiaTapUpload
-from spica.crawler import Crawler, STATUS_UEBERSPRUNGEN
+from spica.crawler import (Crawler, STATUS_UEBERSPRUNGEN, STATUS_FEHLER,
+                           STATUS_FERTIG, _ist_fehler_ergebnis)
 from spica.db import Datenbank
 
 
@@ -180,5 +181,242 @@ def test_galaktischer_filter_ueberspringt_kachel(tmp_path, monkeypatch):
         assert netz_aufrufe == []
         eintrag = crawler.db.kachel_status(int(pixel), cfg.nside)
         assert eintrag["status"] == STATUS_UEBERSPRUNGEN
+    finally:
+        crawler.db.close()
+
+# --- Polkappen-Filter im Crawler ----------------------------------------------
+
+def test_polkappen_filter_ueberspringt_kachel(tmp_path, monkeypatch):
+    """Kacheln ueber max_dec werden ohne Netzabfrage uebersprungen."""
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.anfragen_intervall_sekunden = 0.0
+    cfg.max_dec = 88.0
+    crawler = Crawler(cfg)
+    netz_aufrufe = []
+
+    def verbotene_abfrage(*args, **kwargs):
+        netz_aufrufe.append(args)
+        raise AssertionError("Netzabfrage trotz Polkappen-Filter!")
+
+    monkeypatch.setattr(crawler.panstarrs, "abfrage", verbotene_abfrage)
+    try:
+        pixel = crawler.raster.hp.skycoord_to_healpix(
+            SkyCoord(ra=225.0 * u.deg, dec=89.27 * u.deg, frame="icrs"))
+        status = crawler.bearbeite_kachel(int(pixel))
+        assert status == STATUS_UEBERSPRUNGEN
+        assert netz_aufrufe == []
+        eintrag = crawler.db.kachel_status(int(pixel), cfg.nside)
+        assert "Polkappe" in eintrag["nachricht"]
+    finally:
+        crawler.db.close()
+
+
+# --- Fehler-Backoff ------------------------------------------------------------
+
+def _crawler_fuer_backoff(tmp_path, **ueberschreibungen):
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.anfragen_intervall_sekunden = 0.0
+    for k, v in ueberschreibungen.items():
+        setattr(cfg, k, v)
+    return Crawler(cfg), cfg
+
+
+def test_backoff_erst_ab_schwelle(tmp_path):
+    crawler, cfg = _crawler_fuer_backoff(tmp_path, fehler_backoff_schwelle=3)
+    try:
+        for i in range(2):
+            crawler.db.markiere_kachel(1, cfg.nside, STATUS_FEHLER, "x")
+            assert not crawler._kachel_backoff_aktiv(1)  # unter Schwelle
+        crawler.db.markiere_kachel(1, cfg.nside, STATUS_FEHLER, "x")
+        assert crawler._kachel_backoff_aktiv(1)  # Schwelle erreicht, frisch
+    finally:
+        crawler.db.close()
+
+
+def test_backoff_laeuft_nach_wartezeit_ab(tmp_path):
+    crawler, cfg = _crawler_fuer_backoff(
+        tmp_path, fehler_backoff_schwelle=1,
+        fehler_backoff_basis_sekunden=3600.0)
+    try:
+        crawler.db.markiere_kachel(1, cfg.nside, STATUS_FEHLER, "x")
+        assert crawler._kachel_backoff_aktiv(1)
+        # Zeitstempel 2 Stunden in die Vergangenheit setzen -> Backoff abgelaufen
+        crawler.db.conn.execute(
+            "UPDATE kacheln SET zeitstempel = datetime('now', '-2 hours') "
+            "WHERE pixel_id = 1")
+        crawler.db.conn.commit()
+        assert not crawler._kachel_backoff_aktiv(1)
+    finally:
+        crawler.db.close()
+
+
+def test_backoff_nur_fuer_fehler_status(tmp_path):
+    crawler, cfg = _crawler_fuer_backoff(tmp_path, fehler_backoff_schwelle=1)
+    try:
+        crawler.db.markiere_kachel(1, cfg.nside, STATUS_FERTIG, "ok")
+        assert not crawler._kachel_backoff_aktiv(1)
+        assert not crawler._kachel_backoff_aktiv(999)  # unbekannte Kachel
+    finally:
+        crawler.db.close()
+
+
+def test_backoff_wartezeit_verdoppelt_sich(tmp_path):
+    crawler, cfg = _crawler_fuer_backoff(
+        tmp_path, fehler_backoff_schwelle=1,
+        fehler_backoff_basis_sekunden=100.0,
+        fehler_backoff_max_sekunden=250.0)
+    try:
+        # 1 Fehler: 100 s Wartezeit -> bei 150 s verganger Zeit aktiv
+        crawler.db.markiere_kachel(1, cfg.nside, STATUS_FEHLER, "x")
+        crawler.db.conn.execute(
+            "UPDATE kacheln SET zeitstempel = datetime('now', '-150 seconds') "
+            "WHERE pixel_id = 1")
+        crawler.db.conn.commit()
+        assert not crawler._kachel_backoff_aktiv(1)
+        # 2 Fehler: 200 s -> bei 150 s noch aktiv
+        crawler.db.markiere_kachel(1, cfg.nside, STATUS_FEHLER, "x")
+        crawler.db.conn.execute(
+            "UPDATE kacheln SET zeitstempel = datetime('now', '-150 seconds') "
+            "WHERE pixel_id = 1")
+        crawler.db.conn.commit()
+        assert crawler._kachel_backoff_aktiv(1)
+        # 4 Fehler: 100*2^3=800 s, gedeckelt auf 250 s -> bei 300 s abgelaufen
+        for _ in range(2):
+            crawler.db.markiere_kachel(1, cfg.nside, STATUS_FEHLER, "x")
+        crawler.db.conn.execute(
+            "UPDATE kacheln SET zeitstempel = datetime('now', '-300 seconds') "
+            "WHERE pixel_id = 1")
+        crawler.db.conn.commit()
+        assert not crawler._kachel_backoff_aktiv(1)
+    finally:
+        crawler.db.close()
+
+
+# --- Adaptives Rate-Limit ------------------------------------------------------
+
+def test_ratelimiter_verlange_und_erhole():
+    limiter = RateLimiter(1.0)
+    limiter.verlange(2.0, 60.0)
+    assert limiter.intervall == 2.0
+    limiter.verlange(2.0, 60.0)
+    assert limiter.intervall == 4.0
+    limiter.verlange(100.0, 60.0)  # Deckung
+    assert limiter.intervall == 60.0
+    limiter.erhole(1.0, 0.8)       # 60 -> 1 + 59*0.8 = 48.2
+    assert limiter.intervall == pytest.approx(48.2)
+    for _ in range(100):           # geometrische Annäherung: 0.8^100 ~ 2e-10
+        limiter.erhole(1.0, 0.8)
+    assert limiter.intervall == pytest.approx(1.0, abs=1e-6)
+
+
+def test_pool_melde_fehler_und_erfolg():
+    pool = RateLimiterPool(1.0, adaptiv=True, max_intervall=10.0)
+    pool.warte_fuer("host-a")
+    assert pool._limiter_fuer("host-a").intervall == 1.0
+    pool.melde_fehler("host-a")
+    assert pool._limiter_fuer("host-a").intervall == 2.0
+    pool.melde_fehler("host-a")
+    pool.melde_fehler("host-a")
+    pool.melde_fehler("host-a")  # 16 -> Deckung auf 10
+    assert pool._limiter_fuer("host-a").intervall == 10.0
+    pool.melde_erfolg("host-a")   # 10 -> 1 + 9*0.8 = 8.2
+    assert pool._limiter_fuer("host-a").intervall == pytest.approx(8.2)
+    # andere Hosts bleiben unberuehrt
+    assert pool._limiter_fuer("host-b").intervall == 1.0
+
+
+def test_pool_adaption_abschaltbar():
+    pool = RateLimiterPool(1.0, adaptiv=False)
+    pool.melde_fehler("host-a")
+    assert pool._limiter_fuer("host-a").intervall == 1.0
+    pool.melde_erfolg("host-a")
+    assert pool._limiter_fuer("host-a").intervall == 1.0
+
+
+def test_ist_fehler_ergebnis_muster():
+    assert _ist_fehler_ergebnis((None, False)) is True          # (tab, ok)
+    assert _ist_fehler_ergebnis((None, False, False)) is True   # (tab, ok, abgeschnitten)
+    assert _ist_fehler_ergebnis((None, True)) is False
+    assert _ist_fehler_ergebnis((None, True, True)) is False    # abgeschnitten ist kein Fehler
+    assert _ist_fehler_ergebnis(False) is True                  # Cutout-Download
+    assert _ist_fehler_ergebnis(True) is False
+    assert _ist_fehler_ergebnis(None) is False                  # leeres Ergebnis
+    assert _ist_fehler_ergebnis("tabelle") is False
+
+
+def test_anfrage_meldet_fehler_und_erfolg_an_pool(tmp_path):
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    crawler = Crawler(cfg)
+    meldungen = []
+
+    class FakePool:
+        def warte_fuer(self, host):
+            pass
+
+        def warte(self):
+            pass
+
+        def melde_fehler(self, host, exception=None):
+            meldungen.append(("fehler", host))
+
+        def melde_erfolg(self, host):
+            meldungen.append(("erfolg", host))
+
+    class FakeClient:
+        host = "fake.example"
+
+        def ok_abfrage(self):
+            return (None, True)
+
+        def fehler_abfrage(self):
+            return (None, False)
+
+        def wirft(self):
+            raise ConnectionError("abgebrochen")
+
+    crawler.rate_limiter = FakePool()
+    client = FakeClient()
+    try:
+        crawler._anfrage(client.ok_abfrage)
+        crawler._anfrage(client.fehler_abfrage)
+        try:
+            crawler._anfrage(client.wirft)
+        except ConnectionError:
+            pass
+        assert meldungen == [
+            ("erfolg", "fake.example"),
+            ("fehler", "fake.example"),
+            ("fehler", "fake.example"),
+        ]
+    finally:
+        crawler.db.close()
+
+
+def test_scan_parallel_ueberspringt_backoff_kacheln(tmp_path, monkeypatch):
+    """Pausierte Kacheln werden im parallelen Scan nicht dispatched."""
+    cfg = SpicaConfig()
+    cfg.datenbank_pfad = str(tmp_path / "test.db")
+    cfg.anfragen_intervall_sekunden = 0.0
+    cfg.pause_sekunden = 0.0
+    cfg.max_dec = None  # Polkappen-Filter aus, damit Kacheln 0-5 draggable sind
+    cfg.fehler_backoff_schwelle = 1
+    versucht = []
+
+    def fake_bearbeite(self, pixel_id):
+        versucht.append(pixel_id)
+        self.db.markiere_kachel(pixel_id, self.config.nside, STATUS_FERTIG, "ok")
+        return STATUS_FERTIG
+
+    monkeypatch.setattr(Crawler, "bearbeite_kachel", fake_bearbeite)
+    crawler = Crawler(cfg)
+    try:
+        # Kachel 3 hat bereits einen Frisch-Fehlschlag -> Backoff aktiv
+        crawler.db.markiere_kachel(3, cfg.nside, STATUS_FEHLER, "alt")
+        crawler.scan_parallel(start=0, anzahl=6, worker_anzahl=2)
+        assert 3 not in versucht
+        assert sorted(versucht) == [0, 1, 2, 4, 5]
     finally:
         crawler.db.close()

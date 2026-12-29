@@ -239,8 +239,11 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `variabilitaet_schwelle_mag` / `variabilitaet_min_epochen` | 0.3 / 5 | Variabilitäts-Kriterien (PS1-Epochen) |
 | `worker_anzahl` | 4 | Parallele Kachel-Worker (1 = seriell) |
 | `anfragen_intervall_sekunden` | 1.0 | Mindestabstand zwischen Anfragen an **denselben Host** (pro Host, verschiedene Archive parallel) |
+| `adaptives_rate_limit` / `rate_limit_max_sekunden` | True / 60.0 | Host-Intervall bei Serverfehlern (5xx/Timeout) verdoppeln, bei Erfolg erholen (Deckel) |
+| `fehler_backoff_schwelle` / `fehler_backoff_basis_sekunden` | 3 / 3600 | Kacheln ab so vielen Fehlschlägen pausieren; Wartezeit verdoppelt sich pro Fehler (max. 7 Tage) |
 | `parallele_katalog_abfragen` | True | Referenzkataloge einer Kachel parallel abfragen |
 | `min_galactic_lat` | None | Kacheln mit \|b\| darunter überspringen (Milchstraße; None = aus) |
+| `max_dec` | 88.0 | Nördliche Polkappe überspringen (dec darüber; None = aus) |
 | `eigenbewegung_korrektur` / `ps1_referenz_epoche` | True / 2014.0 | Gaia-Positionen mit pmra/pmdec auf die PS1-Epoche zurückrechnen (gegen Scheinkandidaten durch schnelle Wanderer) |
 | `heller_nachbar_aktiv` / `heller_nachbar_max_mag` / `heller_nachbar_radius_arcsec` | True / 10.0 / 45.0 | Artefakt-Flag „artefakt:heller_nachbar“ bei sehr hellen Nachbarsternen (Spikes/Ghosts) |
 | `gaia_tap_kegelsuche_aktiv` | True | Gaia-Abfrage spaltenreduziert via TAP (async); Fallback: astroquery |
@@ -331,3 +334,7 @@ data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
 - **Alert-Streams (ALeRCE/Fink):** experimentell und per Default aus;
   Broker-APIs sind bewegliche Ziele (Fink war im Test aus dem Zielnetz
   nicht erreichbar).
+- **Fehler-Backoff:** Kacheln mit 3+ Fehlschlägen pausieren (1 h, verdoppelnd
+  bis max. 7 Tage) und werden in dieser Zeit nicht erneut versucht; Erfolg
+  setzt den Zähler zurück. Bei anhaltenden Archive-Störungen (z. B. MAST-504s)
+  drosselt das adaptive Rate-Limit den betroffenen Host zusätzlich automatisch.

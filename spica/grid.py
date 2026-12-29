@@ -54,3 +54,10 @@ class HimmelsRaster:
         Blending, Gaia ROW_LIMIT); solche Kacheln koennen per Config
         uebersprungen werden."""
         return bool(abs(coord.galactic.b.deg) < min_lat)
+
+    def ueber_polkappe(self, coord: SkyCoord, max_dec: float) -> bool:
+        """True, wenn die Kachel in der noerdlichen Polkappe liegt
+        (dec ueber `max_dec`). Die Polkappen liefern viel PS1-Datenmenge
+        bei geringem astronomischem Ertrag und koennen per Config
+        uebersprungen werden."""
+        return bool(coord.dec.deg > max_dec)

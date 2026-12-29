@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS kacheln (
     status          TEXT NOT NULL,
     nachricht       TEXT NOT NULL DEFAULT '',
     simbad_geprueft INTEGER NOT NULL DEFAULT 0,
+    fehler_zaehler  INTEGER NOT NULL DEFAULT 0,
     zeitstempel     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -100,6 +101,9 @@ CREATE INDEX IF NOT EXISTS idx_kandidaten_mag
 
 # Spalten, die bei aelteren Datenbanken per ALTER TABLE nachgezogen werden
 MIGRATION_SPALTEN = {
+    "kacheln": {
+        "fehler_zaehler": "INTEGER NOT NULL DEFAULT 0",
+    },
     "kandidaten": {
         "allwise_geprueft": "INTEGER NOT NULL DEFAULT 0",
         "twomass_geprueft": "INTEGER NOT NULL DEFAULT 0",
@@ -170,15 +174,23 @@ class Datenbank:
 
     def markiere_kachel(self, pixel_id: int, nside: int, status: str,
                         nachricht: str = "", simbad_geprueft: bool = False):
+        """Markiert eine Kachel. Bei Status FEHLER wird der fehler_zaehler
+        erhoeht (Basis fuer den Backoff im Crawler), bei jedem anderen
+        Status auf 0 zurueckgesetzt. ACHTUNG: 'FEHLER' muss zu
+        crawler.STATUS_FEHLER passen."""
+        fehler = 1 if status == "FEHLER" else 0
         self.conn.execute(
-            """INSERT INTO kacheln (pixel_id, nside, status, nachricht, simbad_geprueft, zeitstempel)
-               VALUES (?, ?, ?, ?, ?, datetime('now'))
+            """INSERT INTO kacheln (pixel_id, nside, status, nachricht, simbad_geprueft, fehler_zaehler, zeitstempel)
+               VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
                ON CONFLICT(pixel_id) DO UPDATE SET
                    nside=excluded.nside, status=excluded.status,
                    nachricht=excluded.nachricht,
                    simbad_geprueft=excluded.simbad_geprueft,
+                   fehler_zaehler = CASE WHEN excluded.status = 'FEHLER'
+                                          THEN kacheln.fehler_zaehler + 1
+                                          ELSE 0 END,
                    zeitstempel=excluded.zeitstempel""",
-            (pixel_id, nside, status, nachricht, int(simbad_geprueft)),
+            (pixel_id, nside, status, nachricht, int(simbad_geprueft), fehler),
         )
         self.conn.commit()
 

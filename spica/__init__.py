@@ -22,5 +22,5 @@ HEALPix-Kacheln und gleicht Funde mit SIMBAD, Gaia DR3 und NED ab.
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 __author__ = "CHFDev - Christian Franke"

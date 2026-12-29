@@ -34,6 +34,29 @@ def test_config_default_ist_filter_aus():
     assert cfg.min_galactic_lat is None
 
 
+# --- Polkappen-Filter --------------------------------------------------------
+
+def test_polkappen_filter_erkennt_polregion():
+    raster = HimmelsRaster(nside=64)
+    # Himmelsnordpol und die Ringe aus dem Scan-Log (dec 89.27 / 88.54)
+    coord_pol = SkyCoord(ra=0.0 * u.deg, dec=89.9 * u.deg, frame="icrs")
+    coord_log = SkyCoord(ra=225.0 * u.deg, dec=89.27 * u.deg, frame="icrs")
+    coord_log2 = SkyCoord(ra=67.5 * u.deg, dec=88.54 * u.deg, frame="icrs")
+    coord_normal = SkyCoord(ra=10.0 * u.deg, dec=20.0 * u.deg, frame="icrs")
+    assert raster.ueber_polkappe(coord_pol, 88.0)
+    assert raster.ueber_polkappe(coord_log, 88.0)
+    assert raster.ueber_polkappe(coord_log2, 88.0)
+    assert not raster.ueber_polkappe(coord_normal, 88.0)
+    # mit hoeherer Grenze greift der Filter nicht
+    assert not raster.ueber_polkappe(coord_log2, 89.0)
+
+
+def test_config_polkappen_filter_standardmaessig_aktiv():
+    cfg = SpicaConfig()
+    assert cfg.max_dec is not None
+    assert cfg.max_dec == 88.0
+
+
 # --- Eigenbewegung -----------------------------------------------------------
 
 def _gaia_tabelle(ra, dec, pmra, pmdec, ref_epoch=2016.0):
