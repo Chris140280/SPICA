@@ -9,6 +9,63 @@ und **NED** abgleicht. Alles, was in keinem erreichbaren Referenzkatalog steht,
 wird als Kandidat in einer lokalen SQLite-Datenbank gespeichert – inklusive
 Vorschaubildern (Cutouts) für die visuelle Prüfung.
 
+## Fertige Pakete (Release 0.5.2)
+
+Fertig installierbare Pakete gibt es auf der [Release-Seite](https://github.com/Chris140280/SPICA/releases/latest):
+
+| Paket | Plattform | Voraussetzungen |
+|---|---|---|
+| `SPICA-Setup-0.5.2.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
+| `spica_0.5.2_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
+| `spica_0.5.2_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
+
+### Windows
+
+Setup herunterladen und starten – installiert SPICA inklusive aller
+Abhängigkeiten und legt Startmenü-/Desktop-Verknüpfungen an.
+
+### Linux (Debian, Ubuntu, Mint, Raspberry Pi OS)
+
+```bash
+sudo dpkg -i spica_0.5.2_universal_amd64.deb    # x86-64
+# bzw. auf dem Raspberry Pi 4/5:
+sudo dpkg -i spica_0.5.2_universal_arm64.deb    # ARM64
+
+spica        # grafische Oberfläche
+spica-cli    # Kommandozeile (scan, verify, status, report, ...)
+```
+
+Die Debian-Pakete installieren alle Python-Abhängigkeiten **offline** aus einem
+mitgelieferten Wheelhouse: Die Postinstall-Routine erkennt das System-Python,
+baut ein venv unter `/opt/spica/venv` und legt die Starter `spica` und
+`spica-cli` sowie einen Desktop-Eintrag an. Benutzerdaten liegen XDG-konform
+unter `~/.local/share/spica`. Deinstallation: `sudo dpkg -r spica`.
+
+### Aus dem Quellcode
+
+Siehe [Installation aus dem Quellcode](#installation-aus-dem-quellcode).
+
+**Version 0.5.2** – Linux-Unterstützung und universelle Debian-Pakete:
+
+- **Universelle .deb-Pakete** für amd64 (Python 3.10–3.14) und ARM64/Raspberry
+  Pi 4/5 (Python 3.11–3.13) mit Offline-Installation aus Wheelhouse
+- **Linux-Pfade:** Benutzerdaten XDG-konform unter `~/.local/share/spica`
+- **scipy als Abhängigkeit ergänzt** (wird vom astropy-Koordinaten-Matching
+  im Crossmatch benötigt)
+
+**Version 0.5.1** – Hilfe-Handbuch (13 Kapitel) in der GUI, Scan-Animation im
+Dashboard, SIMBAD-Mirror-Failover, Scan-Planer springt automatisch zur nächsten
+offenen Kachel, PS1-Totalausfallschutz.
+
+**Version 0.5.0** – Scan-Vorfilter (Polkappe, galaktische Breite, PS1-Fußabdruck
+schon im Planer), Auto-Update-Dialog mit SHA256-verifiziertem Download.
+
+**Version 0.4.1** – Polkappen-Filter, Fehler-Backoff für Kacheln, adaptives
+Rate-Limit.
+
+**Version 0.4.0** – Datenablage unter `%LOCALAPPDATA%`, neue Filter und
+Katalog-Prüfungen.
+
 **Version 0.3.0** – große Feature-Erweiterung:
 
 - **Online-Info pro Kandidat:** SIMBAD/NED/Gaia-Abfrage auf Knopfdruck (Objekttyp,
@@ -85,15 +142,19 @@ oder `REFERENZ_FEHLT` werden beim nächsten Lauf automatisch wiederholt.
 gespeichert – aber mit `*_geprueft = 0` markiert. Der Modus `verify` holt diese
 Prüfungen nach, sobald der Katalog wieder verfügbar ist.
 
-## Installation
+## Installation aus dem Quellcode
+
+Voraussetzung: Python 3.10+ (getestet 3.10–3.14) inkl. Tk.
 
 ```bash
-py -m pip install -r requirements.txt
+py -m pip install -r requirements.txt        # Windows
+python3 -m pip install -r requirements.txt   # Linux
 ```
 
 (Getestet mit Python 3.14, astropy 8, astroquery 0.4.12, astropy-healpix 2,
 tenacity 9, pyvo 1.10, scipy 1.18, customtkinter 6, pillow 13, matplotlib 3.11.
-pytest 9 für die Testsuite.)
+pytest 9 für die Testsuite. Benutzerdaten liegen unter Windows in
+`%LOCALAPPDATA%\SPICA`, unter Linux XDG-konform in `~/.local/share/spica`.)
 
 ## Verwendung
 
@@ -101,6 +162,7 @@ pytest 9 für die Testsuite.)
 
 ```bash
 py spica_gui.py          # oder: py run_spica.py gui
+# Unter Linux (Debian-Paket): spica
 ```
 
 Die GUI (customtkinter, Dark Mode) bietet vier Bereiche:
@@ -158,6 +220,9 @@ py run_spica.py report
 ```
 
 Optionen: `--nside`, `--datenbank <pfad>`, `--verbose`.
+Unter Linux (Debian-Paket) heißt der Einstieg `spica-cli` statt
+`py run_spica.py`, z. B. `spica-cli scan --start 1000 --anzahl 10` oder
+`spica-cli status`.
 
 ## Tests
 
@@ -213,7 +278,7 @@ astropy-Hook an `pytest.importorskip`).
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
-Ergebnis: `installer\SPICA-Setup-0.3.0.exe` – installiert das komplette
+Ergebnis: `installer\SPICA-Setup-0.5.2.exe` – installiert das komplette
 Onedir-Paket, legt Startmenü-/Desktop-Verknüpfungen an und zeigt die GPL-Lizenz
 vor der Installation an. Die Datenbank `data\spica.db` wird beim ersten Start
 neben der EXE angelegt.
