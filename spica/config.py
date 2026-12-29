@@ -235,29 +235,52 @@ class SpicaConfig:
     backup_max_anzahl: int = 10  # maximale Anzahl aufbewahrter Backups
 
     def __post_init__(self):
-        """Bei gebundelter EXE (PyInstaller) relative Pfade auf das
-        Benutzer-Datenverzeichnis aufloesen (%LOCALAPPDATA%\\SPICA).
+        """Relative Pfade auf das Benutzer-Datenverzeichnis aufloesen.
 
-        Die Ablage neben der EXE ist seit 0.3.1 nicht mehr zulaessig:
-        Dort installiert der Installer nach C:\\Program Files\\SPICA,
-        wohin normale Benutzer nicht schreiben duerfen - das Programm
-        liess sich dann nur als Administrator starten."""
-        if getattr(sys, "frozen", False):
+        Windows (gebundelte EXE): %LOCALAPPDATA%\\SPICA — die Ablage neben
+        der EXE ist seit 0.3.1 nicht mehr zulaessig (dort installiert der
+        Installer nach C:\\Program Files\\SPICA, wohin normale Benutzer
+        nicht schreiben duerfen).
+        Linux/macOS: immer $XDG_DATA_HOME/spica bzw. ~/.local/share/spica,
+        da eine systemweite Installation nicht ins Arbeitsverzeichnis
+        schreiben darf."""
+        frozen = getattr(sys, "frozen", False)
+        if frozen or not _ist_windows():
             basis = benutzer_daten_ordner()
             for attr in ("datenbank_pfad", "cutout_ordner", "report_ordner",
                          "log_datei", "backup_ordner", "tycho_pfad"):
                 p = Path(getattr(self, attr))
                 if not p.is_absolute():
                     setattr(self, attr, str(basis / p))
-            _alte_daten_uebernehmen(basis)
+            if frozen:
+                _alte_daten_uebernehmen(basis)
+
+
+def _ist_windows() -> bool:
+    """Plattform-Pruefung als Naht fuer Tests.
+
+    os.name direkt zu mocken wuerde pathlib die falsche Path-Klasse
+    waehlen lassen (PosixPath unter Windows) - darum diese Funktion.
+    """
+    return os.name == "nt"
 
 
 def benutzer_daten_ordner() -> Path:
-    """Benutzer-Schreibverzeichnis fuer SPICA-Daten (DB, Logs, Cutouts...)."""
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        return Path(local) / "SPICA"
-    return Path.home() / "AppData" / "Local" / "SPICA"
+    """Benutzer-Schreibverzeichnis fuer SPICA-Daten (DB, Logs, Cutouts...).
+
+    Windows: %LOCALAPPDATA%\\SPICA (Fallback ~/AppData/Local/SPICA).
+    Linux/macOS: $XDG_DATA_HOME/spica bzw. ~/.local/share/spica
+    (XDG Base Directory Specification).
+    """
+    if _ist_windows():
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            return Path(local) / "SPICA"
+        return Path.home() / "AppData" / "Local" / "SPICA"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / "spica"
+    return Path.home() / ".local" / "share" / "spica"
 
 
 def _alte_daten_uebernehmen(basis: Path) -> None:
