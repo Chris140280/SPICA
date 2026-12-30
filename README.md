@@ -9,15 +9,15 @@ und **NED** abgleicht. Alles, was in keinem erreichbaren Referenzkatalog steht,
 wird als Kandidat in einer lokalen SQLite-Datenbank gespeichert – inklusive
 Vorschaubildern (Cutouts) für die visuelle Prüfung.
 
-## Fertige Pakete (Release 0.5.3)
+## Fertige Pakete (Release 0.6.0)
 
 Fertig installierbare Pakete gibt es auf der [Release-Seite](https://github.com/Chris140280/SPICA/releases/latest):
 
 | Paket | Plattform | Voraussetzungen |
 |---|---|---|
-| `SPICA-Setup-0.5.3.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
-| `spica_0.5.3_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
-| `spica_0.5.3_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
+| `SPICA-Setup-0.6.0.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
+| `spica_0.6.0_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
+| `spica_0.6.0_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
 
 ### Windows
 
@@ -27,9 +27,9 @@ Abhängigkeiten und legt Startmenü-/Desktop-Verknüpfungen an.
 ### Linux (Debian, Ubuntu, Mint, Raspberry Pi OS)
 
 ```bash
-sudo dpkg -i spica_0.5.3_universal_amd64.deb    # x86-64
+sudo dpkg -i spica_0.6.0_universal_amd64.deb    # x86-64
 # bzw. auf dem Raspberry Pi 4/5:
-sudo dpkg -i spica_0.5.3_universal_arm64.deb    # ARM64
+sudo dpkg -i spica_0.6.0_universal_arm64.deb    # ARM64
 
 spica        # grafische Oberfläche
 spica-cli    # Kommandozeile (scan, verify, status, report, ...)
@@ -44,6 +44,44 @@ unter `~/.local/share/spica`. Deinstallation: `sudo dpkg -r spica`.
 ### Aus dem Quellcode
 
 Siehe [Installation aus dem Quellcode](#installation-aus-dem-quellcode).
+
+**Version 0.6.0** – wissenschaftliche Kandidatenprüfung und Follow-up-Planung:
+
+- **Evidenz-Score** (`spica/evidenz.py`, v1.1): transparenter, versionierter Score
+  pro Kandidat mit aufgeschlüsselten Komponenten (Kataloglücken, Farb-Auffälligkeit,
+  Gaia-Konflikt, Variabilität, Multi-Filter-Abzug); als Spalte in der GUI-Liste,
+  sortierbar, in Detailansicht und Export enthalten
+- **Signifikanztests für Variabilität** (`spica/signifikanz.py`): χ²-Test,
+  Stetson-J-Index und Mahalanobis-Distanz über die PS1-Einzelepochen; Werte in der
+  DB (`var_chi2`, `var_stetson`), aktivierbar über `variabilitaet_signifikanz_aktiv`
+- **Likelihood-Ratio-Crossmatch** (`crossmatch.py`): alternative Matching-Methode
+  statt festem Radius, die Positionsfehler und lokale Quelldichte berücksichtigt
+  (`match_modus="likelihood"`, `match_lr_schwelle`, `match_positionsfehler_arcsec`)
+- **Multi-Filter- und Qualitätsflags:** `objInfoFlag` und Filter-Anzahl (`n_filter`)
+  aus PS1 MeanObject; Kandidaten mit zu wenigen Filtern werden markiert oder
+  verworfen (`ps1_infoflag_aktiv`, `multifilter_min_bander`,
+  `multifilter_hart_verwerfen`)
+- **Fremdsurveys** (`spica/catalogs/fremdsurveys.py`): optionaler Abgleich gegen
+  DECaLS, unWISE und Gaia XP (per TAP), um Kandidaten mit Gegenstücken in anderen
+  Durchmusterungen zu erkennen (`nutze_decals`/`nutze_unwise`/`nutze_gaia_xp`,
+  CLI: `fremdsurveys`)
+- **Review-Protokoll** (`spica/review.py`): 6-Punkte-Checkliste pro Kandidat,
+  Audit-Trail aller Review-Entscheidungen (DB-Tabelle `review_log`), Zweitprüfung
+  mit Cohen's Kappa zur Übereinstimmungsmessung; GUI-Dialog „Protokoll“
+- **Follow-up-Paket** (`spica/followup.py`): beobachtungsfertige Pakete mit
+  Sichtfenstern (offline via astropy berechnet), Finding Charts und CSV+HTML,
+  sortiert nach Evidenz; Observatorium konfigurierbar (Default: Wendelstein),
+  GUI-Button „Follow-up…“, CLI: `followup`
+- **ML-Ranking optional** (`spica/mlranking.py`): IsolationForest-Anomalie-Ranking
+  als Priorisierungshilfe (`nutze_ml_ranking`, CLI: `mlrank`; benötigt
+  scikit-learn – im Windows-EXE enthalten, sonst optional nachinstallierbar)
+- **Katalog-Versions-Tracking** (`spica/katalogversionen.py`): die verwendeten
+  Katalog-Versionen werden in der DB festgehalten (`katalog_versionen`) und im
+  `status`-Befehl angezeigt – für Reproduzierbarkeit wissenschaftlicher Auswertungen
+- **Fixes:** Layout-Oszillation beim Start behoben (Propagations-Hüllen entkoppeln
+  Listen- und Detailbereich von der Grid-Spaltenverteilung; Regressionstest
+  vorhanden) und RecursionError-Schutz für die customtkinter-Scrollbars
+  (`spica/gui_schutz.py`)
 
 **Version 0.5.3** – Bedienbarkeit, Export und adaptive Oberfläche:
 
@@ -172,7 +210,8 @@ python3 -m pip install -r requirements.txt   # Linux
 
 (Getestet mit Python 3.14, astropy 8, astroquery 0.4.12, astropy-healpix 2,
 tenacity 9, pyvo 1.10, scipy 1.18, customtkinter 6, pillow 13, matplotlib 3.11.
-pytest 9 für die Testsuite. Benutzerdaten liegen unter Windows in
+pytest 9 für die Testsuite. Optional: scikit-learn 1.10 für das ML-Ranking
+(`mlrank`) – im Windows-EXE bereits enthalten. Benutzerdaten liegen unter Windows in
 `%LOCALAPPDATA%\SPICA`, unter Linux XDG-konform in `~/.local/share/spica`.)
 
 ## Verwendung
@@ -192,10 +231,13 @@ Die GUI (customtkinter, Dark Mode) bietet vier Bereiche:
   stoppen, Live-Log (zusätzlich rotierende Logdatei `data/spica.log`)
 - **Kandidaten** – filterbare Liste (nur ausgedehnte, nur variable, max. Mag,
   Review-Status, Limit) mit Detailansicht, **Review-Workflow** (Status
-  offen/interessant/verworfen, Notizfeld, Batch-Aktionen), **Variabilitäts-Prüfung**
+  offen/interessant/verworfen, Notizfeld, Batch-Aktionen, **Protokoll-Dialog**
+  mit Checkliste und Audit-Trail), **Evidenz-Spalte** mit Sortierung,
+  **Variabilitäts-Prüfung** mit Signifikanztests
   und Lichtkurven-Plot, Cutout-Download, **Online-Info** (SIMBAD/NED/Gaia),
   **TNS-Check**, Browser-Links (SIMBAD/NED/Legacy/Aladin), SDSS-Spektrum,
-  **Export als CSV/HTML/XML** und Farb-Farb-Diagramm
+  **Follow-up-Export** (Sichtfenster + Finding Charts), **Export als CSV/HTML/XML**
+  und Farb-Farb-Diagramm
 - **Info** – Über SPICA, Version, Ersteller
 
 ### Kommandozeile
@@ -233,6 +275,15 @@ py run_spica.py cutouts --limit 20
 
 # Variabilitaet eines Kandidaten pruefen (PS1-Einzelepochen)
 py run_spica.py var --id 42
+
+# Kandidaten gegen Fremdsurveys pruefen (DECaLS/unWISE/Gaia XP, optional)
+py run_spica.py fremdsurveys --limit 500
+
+# Beobachtungsfertiges Follow-up-Paket erzeugen (Sichtfenster + Finding Charts)
+py run_spica.py followup --limit 50
+
+# Optionales ML-Ranking der Kandidaten (IsolationForest, benoetigt scikit-learn)
+py run_spica.py mlrank --limit 500
 
 # HTML- und CSV-Report der Kandidaten erzeugen
 py run_spica.py report
@@ -297,7 +348,7 @@ astropy-Hook an `pytest.importorskip`).
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
-Ergebnis: `installer\SPICA-Setup-0.5.3.exe` – installiert das komplette
+Ergebnis: `installer\SPICA-Setup-0.6.0.exe` – installiert das komplette
 Onedir-Paket, legt Startmenü-/Desktop-Verknüpfungen an und zeigt die GPL-Lizenz
 vor der Installation an. Die Datenbank `data\spica.db` wird beim ersten Start
 neben der EXE angelegt.
@@ -342,17 +393,25 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `update_auto_install_aktiv` | True | Dialog: Update herunterladen + automatisch installieren (nur installierte EXE) |
 | `backup_bei_start` / `backup_max_anzahl` | True / 10 | Automatisches DB-Backup beim Start mit Rotation |
 | `backup_ordner` | data/backups | Ablageort der DB-Backups |
+| `match_modus` / `match_lr_schwelle` / `match_positionsfehler_arcsec` | `"radius"` / 1.0 / 1.0 | Abgleichsmethode: fester Radius oder Likelihood-Ratio (Positionsfehler + Quelldichte) |
+| `variabilitaet_signifikanz_aktiv` | False | Signifikanztests (χ², Stetson-J, Mahalanobis) zur Variabilitätsprüfung |
+| `ps1_infoflag_aktiv` | False | `objInfoFlag` aus PS1 MeanObject mitspeichern |
+| `multifilter_min_bander` / `multifilter_hart_verwerfen` / `multifilter_max_pruefung` | 0 / False / 200 | Min. Anzahl PS1-Filter pro Kandidat (0 = aus); hart verwerfen statt flaggen; Netzlast-Deckel pro Kachel |
+| `nutze_decals` / `nutze_unwise` / `nutze_gaia_xp` | False | Fremdsurvey-Abgleich (DECaLS / unWISE / Gaia XP via TAP) |
+| `observatorium_name` / `observatorium_lat` / `observatorium_lon` / `observatorium_hoehe` | Wendelstein / 47.7153 / 12.0122 / 1838 | Beobachtungsort für die Follow-up-Sichtfenster |
+| `followup_limit` / `followup_min_alt_grad` | 50 / 30.0 | Max. Kandidaten im Follow-up-Paket; min. Horizontaltonhöhe |
+| `nutze_ml_ranking` / `ml_min_stichprobe` / `ml_contamination` | False / 20 / 0.05 | Optionales IsolationForest-Ranking (benötigt scikit-learn) |
 
 ## Projektstruktur
 
 ```
-run_spica.py            Einstiegspunkt (CLI: scan / verify / skybot / aktivitaet / tycho / cutouts / var / report / status / gui)
+run_spica.py            Einstiegspunkt (CLI: scan / verify / skybot / aktivitaet / tycho / cutouts / var / report / status / fremdsurveys / followup / mlrank / gui)
 spica_gui.py            GUI-Einstiegspunkt
 SPICA.spec              PyInstaller-Onedir-Build (GUI + CLI, Versionsinfo)
 version_info.txt        Versionsressource fuer die EXE
 installer.iss           Inno-Setup-Skript (Windows-Installer)
 conftest.py             pytest-Konfiguration (Projekt-Root)
-tests/                  pytest-Testsuite (ueber 100 Tests, ohne Netz-Zugriff)
+tests/                  pytest-Testsuite (315 Tests, ohne Netz-Zugriff)
 spica/
   config.py             Zentrale Konfiguration
   db.py                 SQLite-Schicht (WAL, Migration, Review, Statistik)
@@ -366,13 +425,24 @@ spica/
   alertstreams.py       ZTF Alert-Stream-Broker (ALeRCE/Fink)
   cutouts.py            PS1-Cutout-Download
   report.py             HTML/CSV-Reports
-  exporter.py           Kandidaten-Export als CSV/HTML/XML (36 Spalten)
+  exporter.py           Kandidaten-Export als CSV/HTML/XML (41 Spalten)
   onlineinfo.py         SIMBAD/NED/Gaia-Einzelabfrage + Browser-Links
   tns.py                Transient-Name-Server-Check
   aladin.py             Aladin-Lite-Online-URL (verifizierte Parameter)
   update.py             Update-Check via GitHub-Releases
   backup.py             DB-Backup/Rotate/Restore
+  evidenz.py            Transparenter, versionierter Evidenz-Score pro Kandidat
+  signifikanz.py        Signifikanztests (Chi², Stetson-J, Mahalanobis)
+  review.py             Review-Protokoll: Checkliste, Audit-Trail, Cohen's Kappa
+  followup.py           Follow-up-Pakete: Sichtfenster, Finding Charts, CSV+HTML
+  mlranking.py          Optionales IsolationForest-Ranking (scikit-learn)
+  katalogversionen.py   Versions-Tracking der verwendeten Kataloge
   gui.py                Grafische Oberflaeche (customtkinter)
+  gui_common.py         GUI-Grundlagen (Farben, Konstanten, Helfer)
+  gui_frames.py         Wiederverwendbare GUI-Bausteine (FlowFrame, Hilfe, Info)
+  gui_schutz.py         Schutz-Patches fuer customtkinter (Scrollbar-Rekursion)
+  hilfe.py              Handbuch-Inhalte (13 Kapitel)
+  scanmap.py            Himmelskarten-Rendering fuer das Dashboard
   catalogs/
     panstarrs.py        PS1 via MAST (Mean + Detection-Tabellen)
     simbad.py           SIMBAD mit Mirror-Failover
@@ -382,6 +452,7 @@ spica/
     irsa.py             AllWISE / 2MASS / CatWISE via IRSA
     sdss.py             SDSS via astroquery (inkl. Spektrum-Abruf)
     tap_catalogs.py     VLASS / eROSITA via TAP (pyvo)
+    fremdsurveys.py     DECaLS / unWISE / Gaia XP via TAP (optional)
     skybot.py           SkyBoT (IMCCE): Solar-System-Objekte zu Beobachtungsepochen
     tycho.py            Lokaler Tycho-2-Katalog (HEALPix-Index, Offline-Vorfilter)
     common.py           Spalten-Konvertierungshelfer

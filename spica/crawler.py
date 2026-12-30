@@ -60,9 +60,11 @@ from .catalogs.sdss import SdssKatalog
 from .catalogs.tap_catalogs import VlassKatalog, ErositaKatalog
 from .catalogs.skybot import SkybotKatalog, zeit_aus_obstime
 from .catalogs.tycho import TychoKatalog
+from .catalogs.fremdsurveys import DecalsKatalog, UnwiseKatalog, GaiaXpKatalog
 from .catalogs.common import spalte_als_floats
 from .crossmatch import analysiere_abgleich, naechste_distanz_arcsec
 from .filters import erweiterungs_maske, farb_indizes, farb_auffaellig
+from .katalogversionen import registriere_versionen
 from .cutouts import CutoutDownloader
 from .variability import analysiere_objekt
 from .tapmatch import TapAbgleich, GaiaTapUpload
@@ -100,6 +102,9 @@ class Crawler:
         self.erosita = ErositaKatalog(config)
         self.skybot = SkybotKatalog(config)
         self.tycho = TychoKatalog(config)
+        self.decals = DecalsKatalog(config)
+        self.unwise = UnwiseKatalog(config)
+        self.gaia_xp = GaiaXpKatalog(config)
         self.gaia_tap = GaiaTapUpload(config)
         self.cutouts = CutoutDownloader(config)
         # Circuit Breaker fuer den Gaia-TAP-Upload (Server schwankt stark)
@@ -302,6 +307,31 @@ class Crawler:
 
         return None, ref, gaia_coords
 
+    def _lr_kontakte(self, referenzen_mit_limit, bonus_referenzen, radius, cfg):
+        """LR-Parameter je Katalog (nur im Modus 'likelihood' relevant).
+
+        Die lokale Referenzdichte wird aus der Kegel-Flaeche geschaetzt:
+        rho = n_ref / (pi * r^2). Kataloge ohne Treffer liefern keinen
+        Eintrag und fallen auf den Radius-Modus zurueck.
+        """
+        if cfg.match_modus != "likelihood":
+            return None
+        flaeche_arcsec2 = np.pi * radius.to_value(u.arcsec) ** 2
+        kontakte = {}
+        for name, (ref, _limit) in referenzen_mit_limit.items():
+            if ref is not None and len(ref) > 0:
+                kontakte[name] = {
+                    "sigma_arcsec": cfg.match_positionsfehler_arcsec,
+                    "dichte_pro_arcsec2": len(ref) / flaeche_arcsec2,
+                    "schwelle": cfg.match_lr_schwelle}
+        for name, ref in bonus_referenzen.items():
+            if ref is not None and len(ref) > 0:
+                kontakte[name] = {
+                    "sigma_arcsec": cfg.match_positionsfehler_arcsec,
+                    "dichte_pro_arcsec2": len(ref) / flaeche_arcsec2,
+                    "schwelle": cfg.match_lr_schwelle}
+        return kontakte
+
     def bearbeite_kachel(self, pixel_id: int) -> str:
         cfg = self.config
         coord = self.raster.kachel_zentrum(pixel_id)
@@ -335,6 +365,14 @@ class Crawler:
         vlass_tab, vlass_ok = ref.get("vlass", (None, False))
         erosita_tab, erosita_ok = ref.get("erosita", (None, False))
         tycho_tab, tycho_ok = ref.get("tycho", (None, False))
+
+        # Katalog-Versionen protokollieren (wissenschaftliche
+        # Reproduzierbarkeit: "nicht im Katalog" ist versionsabhaengig)
+        registriere_versionen(self.db, [name for name, ok in (
+            ("simbad", simbad_ok), ("gaia", gaia_ok), ("ned", ned_ok),
+            ("allwise", allwise_ok), ("twomass", twomass_ok),
+            ("sdss", sdss_ok), ("catwise", catwise_ok), ("vlass", vlass_ok),
+            ("erosita", erosita_ok), ("tycho", tycho_ok)) if ok])
 
         # Phase 4: Abgleich mit Gruenden
         quellen = self.panstarrs.skycoord(ps)
@@ -370,7 +408,10 @@ class Crawler:
 
         abgleich = analysiere_abgleich(
             quellen, best_mag, referenzen_mit_limit, bonus_referenzen,
-            cfg.match_radius_arcsec)
+            cfg.match_radius_arcsec,
+            match_modus=cfg.match_modus,
+            lr_kontakte=self._lr_kontakte(
+                referenzen_mit_limit, bonus_referenzen, radius, cfg))
 
         bekannt = abgleich["eng_match"] | abgleich["bonus_verworfen"]
         maske = abgleich["luecke_maske"] & ~bekannt
@@ -455,6 +496,10 @@ class Crawler:
         ]
         neu, bestehend = self.db.kandidat_einfuegen_batch(eintraege)
 
+        # 7b. Zusatzpruefungen: PS1-Qualitaetsflags / Multi-Filter (optional,
+        #     Default aus - das Scan-Verhalten bleibt unveraendert)
+        self._zusatzpruefung(kandidaten, obj_ids, ra_arr, dec_arr, cfg)
+
         log.info("Kachel %d: %d PS1-Objekte, %d nach Filtern, %d Kandidaten "
                  "(%d neu, %d bereits bekannt), Referenzen: SIMBAD=%s Gaia=%s NED=%s "
                  "AllWISE=%s 2MASS=%s SDSS=%s CatWISE=%s VLASS=%s eROSITA=%s",
@@ -469,6 +514,42 @@ class Crawler:
                                 f"{len(kandidaten)} Kandidaten, {neu} neu",
                                 simbad_geprueft=simbad_ok)
         return STATUS_FERTIG
+
+    @staticmethod
+    def _filter_anzahl(detektionen) -> int:
+        """Anzahl verschiedener PS1-Filter mit endlicher Detektion."""
+        if (detektionen is None or len(detektionen) == 0
+                or "filterID" not in detektionen.colnames):
+            return 0
+        ids = spalte_als_floats(detektionen["filterID"])
+        return len({int(f) for f in ids if np.isfinite(f)})
+
+    def _zusatzpruefung(self, kandidaten, obj_ids, ra_arr, dec_arr, cfg):
+        """PS1-Qualitaetsflags speichern und optional Multi-Filter zaehlen.
+
+        Reale Objekte erscheinen in mehreren PS1-Filtern/Epochen, Artefakte
+        haeufig nur in einem. Beides ist per Config optional (Default aus).
+        """
+        if cfg.ps1_infoflag_aktiv and "objInfoFlag" in kandidaten.colnames:
+            flags = spalte_als_floats(kandidaten["objInfoFlag"])
+            for i, oid in enumerate(obj_ids):
+                if np.isfinite(flags[i]):
+                    self.db.kandidat_zusatz_setzen(
+                        oid, ps1_infoflag=int(flags[i]))
+        if cfg.multifilter_min_bander <= 0:
+            return
+        for i in range(min(len(obj_ids), cfg.multifilter_max_pruefung)):
+            oid = obj_ids[i]
+            coord = SkyCoord(ra=float(ra_arr[i]) * u.deg,
+                             dec=float(dec_arr[i]) * u.deg, frame="icrs")
+            det = self._anfrage(self.panstarrs.detektionen_fuer_obj, oid, coord)
+            n_filter = self._filter_anzahl(det)
+            self.db.kandidat_zusatz_setzen(oid, n_filter=n_filter)
+            if n_filter < cfg.multifilter_min_bander:
+                grund = f"multifilter:nur_{n_filter}_filter"
+                self.db.grund_vermerken(oid, grund)
+                if cfg.multifilter_hart_verwerfen:
+                    self.db.verwerfen_nach_obj_id(oid, grund)
 
     def _lade_cutouts(self, pixel_id: int):
         """Cutouts fuer die hellsten Kandidaten der Kachel (nur wenn aktiv)."""
@@ -806,9 +887,73 @@ class Crawler:
         ergebnis = self._anfrage(
             analysiere_objekt, self.panstarrs, row["obj_id"],
             row["ra"], row["dec"], self.config)
+        registriere_versionen(self.db, ["panstarrs"])
         if ergebnis.get("variabel"):
-            self.db.variabel_setzen(kandidat_id, ergebnis["max_std"])
+            self.db.variabel_setzen(kandidat_id, ergebnis["max_std"],
+                                    chi2=ergebnis.get("var_chi2"),
+                                    stetson=ergebnis.get("var_stetson"))
         return ergebnis
+
+    # --- Fremdsurvey-Gegenpruefung (unabhaengige Kataloge) -----------------
+
+    def verify_fremdsurveys(self, limit: int = 500, stop_event=None) -> dict:
+        """Prueft offene Kandidaten gegen die aktivierten Fremdsurveys.
+
+        Ein Treffer in einem unabhaengigen Survey verwirft den Kandidaten
+        (bekanntes Gegenstueck, Grund "fremdsurvey:<name>"); ohne Treffer
+        wird die Pruefung als erledigt vermerkt. Bei Abfragefehlern bleibt
+        der Kandidat offen (spaeterer erneuter Versuch).
+
+        Liefert Statistik {geprueft, verworfen, fehler, uebersprungen}.
+        """
+        cfg = self.config
+        surveys = []
+        if cfg.nutze_decals:
+            surveys.append(("decals", self.decals))
+        if cfg.nutze_unwise:
+            surveys.append(("unwise", self.unwise))
+        if cfg.nutze_gaia_xp:
+            surveys.append(("gaia_xp", self.gaia_xp))
+        stats = {"geprueft": 0, "verworfen": 0, "fehler": 0, "uebersprungen": 0}
+        if not surveys:
+            log.info("Fremdsurveys: alle deaktiviert (Config).")
+            stats["uebersprungen"] = -1
+            return stats
+
+        offen = self.db.offene_kandidaten("fremdsurvey", limit=limit)
+        radius = cfg.fremdsurvey_radius_arcsec * u.arcsec
+        for row in offen:
+            if stop_event is not None and stop_event.is_set():
+                break
+            coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg,
+                             frame="icrs")
+            treffer = []
+            fehler = False
+            for name, katalog in surveys:
+                tabelle, ok = self._anfrage(katalog.abfrage, coord, radius)
+                if not ok:
+                    fehler = True
+                    continue
+                if tabelle is not None and len(tabelle) > 0:
+                    treffer.append(name)
+            if fehler and not treffer:
+                stats["fehler"] += 1
+                continue  # bleibt offen fuer einen spaeteren Versuch
+            namen = [n for n, _ in surveys]
+            if treffer:
+                grund = "fremdsurvey:" + "+".join(treffer)
+                self.db.fremdsurvey_setzen(
+                    row["id"], f"Treffer in: {', '.join(treffer)}",
+                    getroffen=True, grund=grund)
+                stats["verworfen"] += 1
+            else:
+                self.db.fremdsurvey_setzen(
+                    row["id"], f"kein Treffer in: {', '.join(namen)}")
+                stats["geprueft"] += 1
+            registriere_versionen(self.db, namen)
+        log.info("Fremdsurveys: %d geprueft, %d verworfen, %d Fehler",
+                 stats["geprueft"], stats["verworfen"], stats["fehler"])
+        return stats
 
     # --- SkyBoT-Nachpruefung (Solar-System-Objekte) -------------------------
 

@@ -27,6 +27,7 @@ busy_timeout) und migriert aeltere Schemata automatisch beim Oeffnen.
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -68,6 +69,16 @@ CREATE TABLE IF NOT EXISTS kandidaten (
     farb_ri         REAL,
     variabel        INTEGER NOT NULL DEFAULT 0,
     var_std         REAL,
+    var_chi2        REAL,
+    var_stetson     REAL,
+    ps1_infoflag    INTEGER,
+    n_filter        INTEGER,
+    fremdsurvey_geprueft INTEGER NOT NULL DEFAULT 0,
+    fremdsurvey_info TEXT NOT NULL DEFAULT '',
+    checkliste      TEXT NOT NULL DEFAULT '',
+    zweit_status    TEXT NOT NULL DEFAULT '',
+    zweit_pruefer   TEXT NOT NULL DEFAULT '',
+    zweit_zeitpunkt TEXT NOT NULL DEFAULT '',
     sichtungen      INTEGER NOT NULL DEFAULT 1,
     erste_sichtung  TEXT NOT NULL DEFAULT (datetime('now')),
     letzte_sichtung TEXT NOT NULL DEFAULT (datetime('now')),
@@ -85,6 +96,23 @@ CREATE TABLE IF NOT EXISTS kandidaten (
     alerts_aktiv    INTEGER NOT NULL DEFAULT 0,
     alerts_info     TEXT NOT NULL DEFAULT '',
     erstellt        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS katalog_versionen (
+    katalog         TEXT PRIMARY KEY,
+    version         TEXT NOT NULL,
+    abgerufen       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS review_log (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    kandidat_id     INTEGER NOT NULL,
+    zeitpunkt       TEXT NOT NULL DEFAULT (datetime('now')),
+    pruefer         TEXT NOT NULL DEFAULT '',
+    aktion          TEXT NOT NULL,
+    status_vorher   TEXT NOT NULL DEFAULT '',
+    status_nachher  TEXT NOT NULL DEFAULT '',
+    notiz           TEXT NOT NULL DEFAULT ''
 );
 
 """
@@ -116,6 +144,16 @@ MIGRATION_SPALTEN = {
         "farb_ri": "REAL",
         "variabel": "INTEGER NOT NULL DEFAULT 0",
         "var_std": "REAL",
+        "var_chi2": "REAL",
+        "var_stetson": "REAL",
+        "ps1_infoflag": "INTEGER",
+        "n_filter": "INTEGER",
+        "fremdsurvey_geprueft": "INTEGER NOT NULL DEFAULT 0",
+        "fremdsurvey_info": "TEXT NOT NULL DEFAULT ''",
+        "checkliste": "TEXT NOT NULL DEFAULT ''",
+        "zweit_status": "TEXT NOT NULL DEFAULT ''",
+        "zweit_pruefer": "TEXT NOT NULL DEFAULT ''",
+        "zweit_zeitpunkt": "TEXT NOT NULL DEFAULT ''",
         "sichtungen": "INTEGER NOT NULL DEFAULT 1",
         "erste_sichtung": "TEXT NOT NULL DEFAULT ''",
         "letzte_sichtung": "TEXT NOT NULL DEFAULT ''",
@@ -169,6 +207,24 @@ class Datenbank:
 
     def close(self):
         self.conn.close()
+
+    # --- Katalog-Versionen (Reproduzierbarkeit) ---------------------------
+
+    def katalog_version_registrieren(self, katalog: str, version: str):
+        """Protokolliert, welche Katalogversion bei einer Abfrage stand."""
+        self.conn.execute(
+            """INSERT INTO katalog_versionen (katalog, version, abgerufen)
+               VALUES (?, ?, datetime('now'))
+               ON CONFLICT(katalog) DO UPDATE SET
+                   version=excluded.version, abgerufen=excluded.abgerufen""",
+            (katalog, version))
+        self.conn.commit()
+
+    def katalog_versionen(self) -> dict[str, tuple[str, str]]:
+        """Liefert {katalog: (version, abgerufen)} aller registrierten Kataloge."""
+        cur = self.conn.execute(
+            "SELECT katalog, version, abgerufen FROM katalog_versionen")
+        return {r["katalog"]: (r["version"], r["abgerufen"]) for r in cur}
 
     # --- Kacheln ---------------------------------------------------------
 
@@ -328,10 +384,18 @@ class Datenbank:
 
     # --- Menschlicher Review ---------------------------------------------
 
-    def review_setzen(self, kandidat_id: int, status: str, notiz: str | None = None):
-        """Status: 'offen', 'interessant' oder 'verworfen'."""
+    def review_setzen(self, kandidat_id: int, status: str, notiz: str | None = None,
+                      pruefer: str = ""):
+        """Status: 'offen', 'interessant' oder 'verworfen'.
+
+        Jede Aenderung wird im review_log (Audit-Trail) protokolliert.
+        """
         if status not in ("offen", "interessant", "verworfen"):
             raise ValueError(f"Ungueltiger Review-Status: {status}")
+        vorher = self.conn.execute(
+            "SELECT mensch_status FROM kandidaten WHERE id = ?",
+            (kandidat_id,)).fetchone()
+        status_vorher = vorher["mensch_status"] if vorher else ""
         if notiz is None:
             self.conn.execute(
                 "UPDATE kandidaten SET mensch_status = ? WHERE id = ?",
@@ -341,6 +405,58 @@ class Datenbank:
                 "UPDATE kandidaten SET mensch_status = ?, notiz = ? WHERE id = ?",
                 (status, notiz, kandidat_id))
         self.conn.commit()
+        self._review_log(kandidat_id, pruefer, "status",
+                         status_vorher, status, notiz or "")
+
+    def _review_log(self, kandidat_id: int, pruefer: str, aktion: str,
+                    status_vorher: str, status_nachher: str, notiz: str = ""):
+        """Schreibt einen Audit-Trail-Eintrag ins review_log."""
+        self.conn.execute(
+            """INSERT INTO review_log
+                   (kandidat_id, pruefer, aktion, status_vorher,
+                    status_nachher, notiz)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (kandidat_id, pruefer, aktion, status_vorher, status_nachher, notiz))
+        self.conn.commit()
+
+    def review_log_eintraege(self, kandidat_id: int | None = None,
+                             limit: int = 500):
+        """Audit-Trail-Eintraege (neueste zuerst), optional je Kandidat."""
+        sql = "SELECT * FROM review_log"
+        params: list = []
+        if kandidat_id is not None:
+            sql += " WHERE kandidat_id = ?"
+            params.append(kandidat_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return self.conn.execute(sql, params).fetchall()
+
+    def checkliste_setzen(self, kandidat_id: int, checked: list[str]):
+        """Speichert die abgehakten Checklisten-Punkte (JSON) + Log-Eintrag."""
+        self.conn.execute(
+            "UPDATE kandidaten SET checkliste = ? WHERE id = ?",
+            (json.dumps(sorted(checked)), kandidat_id))
+        self.conn.commit()
+        self._review_log(kandidat_id, "", "checkliste", "", "",
+                         f"{len(checked)} Punkte abgehakt")
+
+    def zweit_review_setzen(self, kandidat_id: int, status: str, pruefer: str):
+        """Zweitpruefung mit eigenem Status und Pruefer-Namen."""
+        if status not in ("offen", "interessant", "verworfen"):
+            raise ValueError(f"Ungueltiger Review-Status: {status}")
+        self.conn.execute(
+            """UPDATE kandidaten SET zweit_status = ?, zweit_pruefer = ?,
+                   zweit_zeitpunkt = datetime('now') WHERE id = ?""",
+            (status, pruefer, kandidat_id))
+        self.conn.commit()
+        self._review_log(kandidat_id, pruefer, "zweitreview", "", status)
+
+    def zweit_vergleiche(self) -> list[tuple[str, str]]:
+        """(Ersturteil, Zweiturteil)-Paare fuer Cohen's Kappa."""
+        cur = self.conn.execute(
+            """SELECT mensch_status, zweit_status FROM kandidaten
+               WHERE zweit_status != '' AND mensch_status != ''""")
+        return [(r["mensch_status"], r["zweit_status"]) for r in cur]
 
     def notiz_setzen(self, kandidat_id: int, notiz: str):
         self.conn.execute(
@@ -348,10 +464,16 @@ class Datenbank:
             (notiz, kandidat_id))
         self.conn.commit()
 
-    def variabel_setzen(self, kandidat_id: int, std: float):
+    def variabel_setzen(self, kandidat_id: int, std: float,
+                        chi2: float | None = None,
+                        stetson: float | None = None):
+        """Speichert Variabilitaet mit optionalen Signifikanzkennzahlen."""
         self.conn.execute(
-            "UPDATE kandidaten SET variabel = 1, var_std = ? WHERE id = ?",
-            (std, kandidat_id))
+            """UPDATE kandidaten SET variabel = 1, var_std = ?,
+                   var_chi2 = COALESCE(?, var_chi2),
+                   var_stetson = COALESCE(?, var_stetson)
+               WHERE id = ?""",
+            (std, chi2, stetson, kandidat_id))
         self.conn.commit()
 
     def online_info_setzen(self, kandidat_id: int, info: str,
@@ -381,6 +503,52 @@ class Datenbank:
             (int(aktiv), info, kandidat_id))
         self.conn.commit()
 
+    # --- Zusatzpruefungen (PS1-Qualitaetsflags, Multi-Filter) -------------
+
+    def kandidat_zusatz_setzen(self, obj_id: str, **felder):
+        """Setzt Zusatzfelder (ps1_infoflag, n_filter) ueber die obj_id."""
+        erlaubt = {"ps1_infoflag", "n_filter"}
+        sets = ", ".join(f"{k} = ?" for k in felder if k in erlaubt)
+        werte = [v for k, v in felder.items() if k in erlaubt]
+        if not sets:
+            return
+        self.conn.execute(
+            f"UPDATE kandidaten SET {sets} WHERE obj_id = ?",
+            (*werte, obj_id))
+        self.conn.commit()
+
+    def grund_vermerken(self, obj_id: str, text: str):
+        """Haengt einen Grund-Text an den bestehenden grund-String an."""
+        self.conn.execute(
+            """UPDATE kandidaten SET grund = CASE WHEN grund = '' THEN ?
+                   ELSE grund || ',' || ? END WHERE obj_id = ?""",
+            (text, text, obj_id))
+        self.conn.commit()
+
+    def verwerfen_nach_obj_id(self, obj_id: str, grund: str):
+        """Verwirft einen Kandidaten ueber die obj_id (fuer Zusatzpruefungen)."""
+        self.conn.execute(
+            """UPDATE kandidaten SET verworfen = 1, verworfen_grund = ?
+               WHERE obj_id = ?""",
+            (grund, obj_id))
+        self.conn.commit()
+
+    def fremdsurvey_setzen(self, kandidat_id: int, info: str,
+                           getroffen: bool = False, grund: str = ""):
+        """Speichert das Fremdsurvey-Ergebnis; Treffer verwirft den Kandidaten."""
+        if getroffen:
+            self.conn.execute(
+                """UPDATE kandidaten SET fremdsurvey_geprueft = 1,
+                       fremdsurvey_info = ?, verworfen = 1, verworfen_grund = ?
+                   WHERE id = ?""",
+                (info, grund, kandidat_id))
+        else:
+            self.conn.execute(
+                """UPDATE kandidaten SET fremdsurvey_geprueft = 1,
+                       fremdsurvey_info = ? WHERE id = ?""",
+                (info, kandidat_id))
+        self.conn.commit()
+
     # --- Abfragen fuer GUI/Reports ----------------------------------------
 
     def kandidaten_fuer_liste(self, nur_ausgedehnt: bool = False,
@@ -395,7 +563,7 @@ class Datenbank:
                         grund, farb_gr, farb_ri, variabel, var_std, sichtungen,
                         mensch_status, notiz, cutout_pfad,
                         online_info, online_info_abgerufen, pm_ra, pm_dec,
-                        tns_geprueft, tns_name
+                        tns_geprueft, tns_name, n_filter, ps1_infoflag
                  FROM kandidaten WHERE verworfen = 0"""
         params: list = []
         if nur_ausgedehnt:
@@ -425,7 +593,8 @@ class Datenbank:
                   "twomass": "twomass_geprueft", "sdss": "sdss_geprueft",
                   "catwise": "catwise_geprueft", "vlass": "vlass_geprueft",
                   "erosita": "erosita_geprueft", "skybot": "skybot_geprueft",
-                  "alerts": "alerts_geprueft"}[katalog]
+                  "alerts": "alerts_geprueft",
+                  "fremdsurvey": "fremdsurvey_geprueft"}[katalog]
         cur = self.conn.execute(
             f"""SELECT * FROM kandidaten
                 WHERE verworfen = 0 AND {spalte} = 0

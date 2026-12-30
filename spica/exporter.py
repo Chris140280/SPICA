@@ -31,6 +31,8 @@ from datetime import datetime
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from .evidenz import annotiere
+
 # (DB-Schluessel, Spaltenueberschrift) - gemeinsame Spaltenmenge fuer alle Formate
 SPALTEN: list[tuple[str, str]] = [
     ("obj_id", "objID"),
@@ -42,6 +44,11 @@ SPALTEN: list[tuple[str, str]] = [
     ("erweitert", "ausgedehnt"),
     ("variabel", "variabel"),
     ("var_std", "var_std"),
+    ("var_chi2", "var_chi2"),
+    ("var_stetson", "var_stetson"),
+    ("evidenz_score", "Evidenz_Score"),
+    ("evidenz_version", "Evidenz_Version"),
+    ("evidenz_details", "Evidenz_Details"),
     ("grund", "Grund"),
     ("farb_gr", "g-r"),
     ("farb_ri", "r-i"),
@@ -85,6 +92,7 @@ def _wert(row, schluessel: str):
 def export_csv(rows, pfad) -> Path:
     """Schreibt die Kandidaten als CSV (UTF-8, Kopfzeile mit Labeln)."""
     pfad = Path(pfad)
+    rows = annotiere(rows)
     with open(pfad, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow([label for _, label in SPALTEN])
@@ -96,6 +104,7 @@ def export_csv(rows, pfad) -> Path:
 def export_xml(rows, pfad) -> Path:
     """Schreibt die Kandidaten als XML (ein <kandidat>-Element je Zeile)."""
     pfad = Path(pfad)
+    rows = annotiere(rows)
     root = ET.Element("spica")
     liste = ET.SubElement(root, "kandidaten", {"anzahl": str(len(rows))})
     for row in rows:
@@ -118,6 +127,7 @@ def export_html(rows, pfad, titel: str = "SPICA Kandidaten") -> Path:
     Listen nicht als ein einzelner String im Speicher landen.
     """
     pfad = Path(pfad)
+    rows = annotiere(rows)
     zeitstempel = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     kopf = "".join(f"<th>{html.escape(label)}</th>" for _, label in SPALTEN)
 

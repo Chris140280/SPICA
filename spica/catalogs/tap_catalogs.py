@@ -63,6 +63,7 @@ class TapBonusKatalog:
     tabelle = ""
     ra_spalte = "ra"
     dec_spalte = "dec"
+    where_zusatz = ""  # z. B. "has_xp_spectra = 'TRUE'" (optional)
 
     def __init__(self, config: SpicaConfig):
         self.config = config
@@ -89,6 +90,7 @@ class TapBonusKatalog:
             f"SELECT * FROM {self.tabelle} "
             f"WHERE CONTAINS(POINT('ICRS', {self.ra_spalte}, {self.dec_spalte}), "
             f"CIRCLE('ICRS', {coord.ra.deg:.6f}, {coord.dec.deg:.6f}, {radius_deg:.6f})) = 1"
+            + (f" AND {self.where_zusatz}" if self.where_zusatz else "")
         )
 
         @retry(

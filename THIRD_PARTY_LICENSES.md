@@ -27,12 +27,18 @@ Angaben stammen aus den Metadaten der jeweils installierten Paketversionen.
 | pyvo | 1.10.0 | BSD-3-Clause | https://github.com/astropy/pyvo |
 | scipy | 1.18.1 | BSD-3-Clause | https://scipy.org |
 | matplotlib | 3.11.2 | PSF-based (matplotlib-Lizenz) | https://matplotlib.org |
+| scikit-learn | 1.10.0 | BSD-3-Clause | https://scikit-learn.org |
 | pytest | 9.2.0 | MIT | https://pytest.org |
 
 Hinweise: scipy wird von astropy (`match_to_catalog_sky`) zur Laufzeit
-benötigt und ist im EXE-Bundle enthalten. matplotlib wird nur als
-Build-Voraussetzung benötigt (astropy-Hook), ist aber NICHT im Bundle.
-pytest wird nur für die Testsuite verwendet.
+benötigt und ist im EXE-Bundle enthalten. matplotlib wird zur Laufzeit für
+die Lichtkurven- und Spektrum-Plots benötigt und ist im EXE-Bundle enthalten.
+scikit-learn wird nur für das optionale ML-Ranking (`mlrank`,
+`nutze_ml_ranking`) benötigt; es ist im Windows-EXE-Bundle enthalten, aber
+nicht in `requirements.txt` (und damit nicht im Debian-Wheelhouse) – auf
+Systemen ohne scikit-learn meldet `mlrank` einen klaren Hinweis und der
+Rest von SPICA läuft uneingeschränkt. pytest wird nur für die Testsuite
+verwendet.
 
 ## Transitive Abhängigkeiten (mitgebündelt)
 
@@ -43,6 +49,14 @@ pytest wird nur für die Testsuite verwendet.
 | certifi | 2026.11.20 | MPL-2.0 | https://github.com/certifi/python-certifi |
 | charset-normalizer | 3.5.3 | MIT | https://github.com/jawah/charset_normalizer |
 | darkdetect | 0.8.0 | BSD-3-Clause | https://github.com/albertasquare/darkdetect |
+| joblib | 1.6.0 | BSD-3-Clause | https://joblib.readthedocs.io |
+| threadpoolctl | 3.8.0 | BSD-3-Clause | https://github.com/joblib/threadpoolctl |
+| contourpy | 1.4.0 | BSD-3-Clause | https://contourpy.readthedocs.io |
+| cycler | 0.12.1 | BSD-3-Clause | https://github.com/matplotlib/cycler |
+| fonttools | 4.69.1 | MIT | https://github.com/fonttools/fonttools |
+| kiwisolver | 1.5.1 | BSD-3-Clause | https://github.com/nucleic/kiwi |
+| pyparsing | 3.3.4 | MIT | https://github.com/pyparsing/pyparsing |
+| python-dateutil | 4.0.0 | BSD-3-Clause | https://github.com/dateutil/dateutil |
 
 ## Laufzeitumgebung
 
@@ -53,7 +67,7 @@ pytest wird nur für die Testsuite verwendet.
 
 ## Lizenztexte (Kurzfassungen)
 
-### BSD-3-Clause (astropy, astroquery, astropy-healpix, numpy, pyerfa, pyvo, idna, darkdetect u. a.)
+### BSD-3-Clause (astropy, astroquery, astropy-healpix, numpy, pyerfa, pyvo, scipy, scikit-learn, joblib, threadpoolctl, contourpy, cycler, kiwisolver, python-dateutil, idna, darkdetect u. a.)
 
 Copyright (c) des jeweiligen Projekts und seiner Beitragenden.
 All rights reserved.
@@ -84,7 +98,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 Volltexte: https://opensource.org/license/bsd-3-clause
 
-### MIT (PyYAML, urllib3, charset-normalizer)
+### MIT (PyYAML, urllib3, charset-normalizer, pyparsing, fonttools)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -131,6 +145,13 @@ Mozilla Public License 2.0. Volltext: https://www.mozilla.org/MPL/2.0/
 ### PSF-2.0 (Python)
 
 Volltext: https://docs.python.org/3/license.html
+
+### PSF-based (matplotlib)
+
+matplotlib verwendet eine eigene, auf der PSF-Lizenz basierende Lizenz
+(mit zusätzlichen Bild-/Font-Komponenten unter eigenen Lizenzen, u. a.
+BSD-3-Clause und MIT – siehe oben). Volltext:
+https://matplotlib.org/stable/users/project/license.html
 
 ## Datenquellen und Anerkennung (Acknowledgments)
 

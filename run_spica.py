@@ -86,6 +86,20 @@ def main():
                               help="Kandidaten gegen ZTF Alert-Streams (ALeRCE/Fink) pruefen")
     p_alerts.add_argument("--limit", type=int, default=500)
 
+    p_fremd = sub.add_parser("fremdsurveys",
+                             help="Kandidaten gegen aktivierte Fremdsurveys pruefen")
+    p_fremd.add_argument("--limit", type=int, default=500)
+
+    p_follow = sub.add_parser("followup",
+                              help="Follow-up-Paket (Beobachtungsliste) erzeugen")
+    p_follow.add_argument("--limit", type=int, default=None)
+    p_follow.add_argument("--ordner", type=str, default=None)
+    p_follow.add_argument("--datum", type=str, default=None,
+                          help="YYYY-MM-DD (Default: heute)")
+
+    sub.add_parser("mlrank",
+                   help="Optionales ML-Ranking (Isolation Forest) anzeigen")
+
     p_tycho = sub.add_parser("tycho", help="Lokalen Tycho-2-Katalog verwalten")
     p_tycho.add_argument("--download", action="store_true",
                          help="Katalog einmalig via Vizier herunterladen")
@@ -115,6 +129,11 @@ def main():
         db = Datenbank(config.datenbank_pfad)
         for schluessel, wert in db.statistik().items():
             print(f"{schluessel:32s} {wert}")
+        versionen = db.katalog_versionen()
+        if versionen:
+            print("\nKatalog-Versionen (Reproduzierbarkeit):")
+            for katalog, (version, zeit) in sorted(versionen.items()):
+                print(f"  {katalog:12s} {version}  (abgerufen: {zeit})")
         db.close()
         return
 
@@ -164,6 +183,38 @@ def main():
             crawler.verify_skybot(limit=args.limit)
         elif args.befehl == "aktivitaet":
             crawler.verify_alerts(limit=args.limit)
+        elif args.befehl == "fremdsurveys":
+            stats = crawler.verify_fremdsurveys(limit=args.limit)
+            print(f"Fremdsurveys: {stats}")
+        elif args.befehl == "followup":
+            from pathlib import Path
+            from spica.followup import followup_paket
+            ordner = args.ordner or str(
+                Path(config.report_ordner) / "followup")
+            ergebnis = followup_paket(crawler.db, config, ordner,
+                                     limit=args.limit, datum=args.datum)
+            print(f"Follow-up-Paket: {ergebnis}")
+        elif args.befehl == "mlrank":
+            from spica.evidenz import bewerte
+            from spica.mlranking import ml_verfuegbar, ranke_kandidaten
+            if not ml_verfuegbar():
+                print("scikit-learn nicht installiert - ML-Ranking nicht "
+                      "verfuegbar (optionale Abhaengigkeit).")
+            elif not config.nutze_ml_ranking:
+                print("ML-Ranking ist deaktiviert (config.nutze_ml_ranking).")
+            else:
+                rows = crawler.db.alle_kandidaten(nur_aktive=True)
+                scores = ranke_kandidaten(rows, config)
+                if not scores:
+                    print(f"Zu wenige Kandidaten fuer ein Training "
+                          f"(min. {config.ml_min_stichprobe}).")
+                else:
+                    print("ML-Ranking (Isolation Forest, hoeher = anomaler):")
+                    for oid, s in sorted(scores.items(),
+                                         key=lambda t: -t[1])[:20]:
+                        row = next(r for r in rows if r["obj_id"] == oid)
+                        print(f"  {oid:12s} ml={s:+.3f} "
+                              f"evidenz={bewerte(row, config)[0]:.0f}")
     finally:
         crawler.db.close()
 

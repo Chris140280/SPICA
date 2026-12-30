@@ -47,6 +47,13 @@ class SpicaConfig:
 
     # --- Katalogabgleich ---
     match_radius_arcsec: float = 3.0  # Standard-Match-Radius gegen Referenzkataloge
+    # Likelihood-Ratio-Matching (Sutherland & Saunders 1992) als Alternative
+    # zum festen Radius: Ein Match wird ueber die LR akzeptiert statt ueber
+    # die Distanz, unter Einbezug des Positionsfehlers und der lokalen
+    # Referenzdichte. Default "radius" haelt das bisherige Verhalten.
+    match_modus: str = "radius"  # "radius" | "likelihood"
+    match_lr_schwelle: float = 1.0  # LR >= Schwelle gilt als Match
+    match_positionsfehler_arcsec: float = 1.0  # kombinierter Positionsfehler (sigma)
     gaia_row_limit: int = 500000  # Gaia ROW_LIMIT (Standard 50 waere viel zu klein)
     nied_radius_faktor: float = 1.0  # NED-Suchradius relativ zum Kachel-Suchradius
 
@@ -130,9 +137,35 @@ class SpicaConfig:
     fehler_backoff_basis_sekunden: float = 3600.0  # 1 h nach dem 3. Fehler
     fehler_backoff_max_sekunden: float = 7 * 24 * 3600.0  # max. 7 Tage
 
+    # --- Multi-Filter-Bestaetigung & PS1-Qualitaetsflags ---
+    # Reale Objekte erscheinen in mehreren PS1-Filtern/Epochen; Artefakte
+    # (Ghosts, Defekte) haeufig nur in einem. Default aus, damit das
+    # bisherige Scan-Verhalten unveraendert bleibt.
+    ps1_infoflag_aktiv: bool = False  # objInfoFlag aus MeanObject mitspeichern
+    multifilter_min_bander: int = 0  # 0 = aus; sonst min. Anzahl PS1-Filter
+    multifilter_hart_verwerfen: bool = False  # True: verwerfen statt nur flaggen
+    multifilter_max_pruefung: int = 200  # max. Kandidaten pro Kachel (Netzlast)
+
     # --- Variabilitaet (PS1-Detection-Tabelle) ---
     variabilitaet_schwelle_mag: float = 0.3  # Std-Abweichung ueber Epochen
     variabilitaet_min_epochen: int = 5
+    # Zusaetzliche Signifikanztests (chi²/Stetson-J gegen die Photometrie-
+    # fehler). Die Kennzahlen werden immer berechnet und gespeichert; die
+    # Entscheidung "variabel" zusaetzlich davon abhaengig zu machen ist
+    # optional (Default aus, damit das bisherige Verhalten erhalten bleibt).
+    variabilitaet_signifikanz_aktiv: bool = False
+    variabilitaet_p_schwelle: float = 0.01  # p-Wert-Schwelle fuer Variabilitaet
+    variabilitaet_stetson_schwelle: float = 2.0  # J-Schwelle (konstant ~0.8)
+
+    # --- Stellarer Lokkus fuer Farb-Signifikanz (Mahalanobis) ---
+    # Zentrum und Kovarianz des stellaren Lokkus in der (g-r, r-i)-Ebene.
+    # Die Defaults sind grobe Main-Sequence-Approximationen und koennen an
+    # eigene Stichproben angepasst werden.
+    farbe_locus_gr: float = 0.45
+    farbe_locus_ri: float = 0.15
+    farbe_locus_kov_gr_gr: float = 0.09   # (0.3 mag)^2
+    farbe_locus_kov_ri_ri: float = 0.04   # (0.2 mag)^2
+    farbe_locus_kov_gr_ri: float = 0.02
 
     # --- Netzwerk / Resilienz ---
     pause_sekunden: float = 3.0  # Hoefliche Pause zwischen Kacheln (seriell)
@@ -203,6 +236,21 @@ class SpicaConfig:
     tycho_pfad: str = "data/tycho2.csv"  # CSV mit Spalten ra_deg,dec_deg,vmag
     tycho_download_aktiv: bool = True  # fehlenden Katalog einmalig via Vizier laden
 
+    # --- Fremdsurvey-Bestaetigung (unabhaengige Kataloge) ---
+    # Optionale Gegenpruefung gespeicherter Kandidaten gegen unabhaengige
+    # Surveys. Ein Treffer bedeutet: das Objekt ist in einem unabhaengigen
+    # Datensatz bekannt -> Kandidat wird verworfen (Grund "fremdsurvey:...").
+    # Default alles aus; Tabellennamen vor Aktivierung gegen den Dienst
+    # verifizieren (besonders unwise_tabelle).
+    nutze_decals: bool = False
+    nutze_unwise: bool = False
+    nutze_gaia_xp: bool = False
+    fremdsurvey_radius_arcsec: float = 3.0
+    decals_tap_url: str = "https://datalab.noirlab.edu/tap"
+    decals_tabelle: str = "ls_dr10.tractor"
+    unwise_tap_url: str = "https://irsa.ipac.caltech.edu/TAP"
+    unwise_tabelle: str = "unwise_pdr3f"
+
     # --- Alert-Streams (ZTF-Broker: ALeRCE/Fink) ---
     # Experimentell: prueft Kandidaten gegen aktuelle ZTF-Alert-Streams.
     # Default aus, da Broker-APIs bewegliche Ziele sind.
@@ -233,6 +281,26 @@ class SpicaConfig:
     backup_ordner: str = "data/backups"
     backup_bei_start: bool = True  # automatisches Backup beim GUI-Start
     backup_max_anzahl: int = 10  # maximale Anzahl aufbewahrter Backups
+
+    # --- Follow-up-Beobachtungsplanung ---
+    # Sichtbarkeitsfenster fuer Folgebeobachtungen der priorisierten
+    # Kandidaten. Default-Observatorium: Wendelstein-Observatorium
+    # (LMU/MPE, 47.7153 N, 12.0122 E, 1838 m) - an eigene Standorte
+    # anpassbar.
+    observatorium_name: str = "Wendelstein-Observatorium"
+    observatorium_lat: float = 47.7153
+    observatorium_lon: float = 12.0122
+    observatorium_hoehe: float = 1838.0  # Meter ueber NN
+    followup_limit: int = 50  # max. Kandidaten im Follow-up-Paket
+    followup_min_alt_grad: float = 30.0  # Entspricht Airmass ~ 2
+
+    # --- Optionales ML-Ranking (Isolation Forest) ---
+    # Nur Priorisierungshilfe, kein Entdeckungsbeweis (Details siehe
+    # spica/mlranking.py). Benoetigt optional installiertes scikit-learn;
+    # ohne sklearn oder bei Default aus passiert nichts.
+    nutze_ml_ranking: bool = False
+    ml_min_stichprobe: int = 20  # min. Kandidaten fuer ein Training
+    ml_contamination: float = 0.05  # erwarteter Anomalie-Anteil
 
     def __post_init__(self):
         """Relative Pfade auf das Benutzer-Datenverzeichnis aufloesen.

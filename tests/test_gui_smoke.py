@@ -10,6 +10,7 @@ Test zurueck.
 """
 
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -306,3 +307,38 @@ def test_adaptives_layout(app):
     app._scanmap_frame_zeichnen()
     assert app._scanmap_ref.width() == 600
     assert app._scanmap_ref.height() == 300
+
+
+def test_kein_configure_sturm_auf_kandidaten_tab(app):
+    """Regression: Layout-Oszillation zwischen Listen- und Detailspalte.
+
+    Vor den Propagations-Hüllen (grid_propagate(False)) koppelte die
+    angeforderte Breite von Baum und Detailinhalt in die Spaltenverteilung
+    des Parents zurueck: die Spalten schaukelten sich zu einer
+    Endlos-Schwingung auf (Configure-Sturm, eingefrorene Event-Loop).
+    Nach dem Settling darf im Ruhezustand kein Configure-Event mehr
+    entstehen.
+    """
+    app.deiconify()
+    app.geometry("1920x1009+6000+108")  # off-screen, stoert nicht
+    app._zeige("kandidaten")
+    zaehler = {"n": 0}
+
+    def zaehle(_event):
+        zaehler["n"] += 1
+
+    app.bind_all("<Configure>", zaehle)
+    try:
+        for _ in range(30):  # Settling abarbeiten (mit Zeit fuers Mapping)
+            app.update()
+            time.sleep(0.05)
+        zaehler["n"] = 0
+        for _ in range(30):  # Ruhezustand: darf nichts mehr feuern
+            app.update()
+            time.sleep(0.05)
+        assert zaehler["n"] == 0, (
+            f"Layout oszilliert weiter: {zaehler['n']} Configure-Events "
+            "im Ruhezustand")
+    finally:
+        app.unbind_all("<Configure>")
+        app.withdraw()

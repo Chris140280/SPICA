@@ -27,7 +27,7 @@ def test_dispatch_deckt_alle_nachrichtentypen_ab():
     erwartet = {"log", "fertig", "cutout_fertig", "var_fertig", "online_fertig",
                 "tns_fertig", "lightcurve_fertig", "spektrum_fertig",
                 "update_fertig", "update_fortschritt", "update_download_fertig",
-                "backup_fertig", "export_fertig"}
+                "backup_fertig", "export_fertig", "followup_fertig"}
     assert erwartet <= set(dispatch)
 
 
@@ -168,3 +168,18 @@ def test_msg_export_fertig_einzeldatei_und_leer():
     gui.SpicaApp._msg_export_fertig(
         app3, ({"format": "CSV", "pro_kachel": False}, "fehler", "Disk voll"))
     assert "fehlgeschlagen" in app3._log_append.call_args[0][0]
+
+
+def test_msg_followup_fertig():
+    app = _app_mock()
+    gui.SpicaApp._msg_followup_fertig(
+        app, ({"ziel": "D:/paket"}, "ok",
+              {"n": 12, "observatorium": "Wendelstein-Observatorium",
+               "ordner": "D:/paket"}))
+    text = app._log_append.call_args[0][0]
+    assert "12" in text and "Wendelstein" in text and "D:/paket" in text
+
+    app2 = _app_mock()
+    gui.SpicaApp._msg_followup_fertig(
+        app2, ({"ziel": "D:/paket"}, "fehler", "kein Platz"))
+    assert "fehlgeschlagen" in app2._log_append.call_args[0][0]

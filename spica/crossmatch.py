@@ -40,12 +40,37 @@ def naechste_distanz_arcsec(quellen: SkyCoord, referenz: SkyCoord) -> np.ndarray
     return abstand.to_value(u.arcsec)
 
 
+def likelihood_ratio(distanz_arcsec: np.ndarray, sigma_arcsec: float,
+                     dichte_pro_arcsec2: float) -> np.ndarray:
+    """Likelihood Ratio fuer den naechsten Referenznachbarn.
+
+    Vereinfachte Form nach Sutherland & Saunders (1992, MNRAS 259, 413):
+        LR = exp(-d² / (2 sigma²)) / (2 pi sigma² rho)
+    mit d = Distanz in arcsec, sigma = kombinierter Positionsfehler,
+    rho = lokale Referenzdichte pro Quadratbogensekunde.
+
+    LR >> 1: Treffer ist wahrscheinlich echte Identifikation.
+    LR << 1: Zufallstreffer bei dieser Dichte wahrscheinlicher.
+    Ungueltige Eingaben (sigma/rho <= 0, NaN-Distanzen) -> LR 0.
+    """
+    d = np.asarray(distanz_arcsec, dtype=float)
+    if sigma_arcsec <= 0 or dichte_pro_arcsec2 <= 0:
+        return np.zeros_like(d)
+    with np.errstate(over="ignore", invalid="ignore"):
+        lr = np.exp(-d ** 2 / (2.0 * sigma_arcsec ** 2)) / (
+            2.0 * np.pi * sigma_arcsec ** 2 * dichte_pro_arcsec2)
+    return np.where(np.isfinite(d), lr, 0.0)
+
+
 def analysiere_abgleich(
     quellen: SkyCoord,
     best_mag: np.ndarray,
     referenzen_mit_limit: dict[str, tuple[SkyCoord, float]],
     bonus_referenzen: dict[str, SkyCoord],
     match_radius_arcsec: float,
+    *,
+    match_modus: str = "radius",
+    lr_kontakte: dict | None = None,
 ) -> dict:
     """Analysiert den Abgleich und liefert alle Masken.
 
@@ -55,33 +80,50 @@ def analysiere_abgleich(
     best_mag : beste PS1-Helligkeit je Objekt (NaN = unbekannt)
     referenzen_mit_limit : {name: (SkyCoord, limit_mag)}
     bonus_referenzen : {name: SkyCoord}
-    match_radius_arcsec : Match-Radius
+    match_radius_arcsec : Match-Radius (Modus "radius")
+    match_modus : "radius" (Default, bisheriges Verhalten) oder "likelihood"
+    lr_kontakte : {name: {"sigma_arcsec", "dichte_pro_arcsec2", "schwelle"}}
+        LR-Parameter je Katalog; nur im Modus "likelihood" ausgewertet.
+        Kataloge ohne Eintrag fallen auf den Radius-Modus zurueck.
 
     Returns
     -------
     dict mit:
       luecke_maske     - Objekt heller als Kataloglimit und dort ungematcht
       gruende          - Liste von Grund-Strings je Objekt ("luecke:gaia,...")
-      eng_match        - innerhalb Match-Radius in ANY Limit-Katalog getroffen
+      eng_match        - innerhalb Match-Kriterium in ANY Limit-Katalog getroffen
       bonus_verworfen  - in einem Bonus-Katalog getroffen
+      lr               - {name: LR-Array} fuer im LR-Modus gepruefte Kataloge
     """
     n = len(quellen)
     gruende = [""] * n
     eng_match = np.zeros(n, dtype=bool)
     bonus_verworfen = np.zeros(n, dtype=bool)
     luecke_maske = np.zeros(n, dtype=bool)
+    lr_ausgabe: dict[str, np.ndarray] = {}
+
+    def getroffen_maske(name: str, distanz: np.ndarray) -> np.ndarray:
+        """Match-Kriterium je nach Modus (Radius oder Likelihood Ratio)."""
+        if (match_modus == "likelihood" and lr_kontakte
+                and name in lr_kontakte):
+            k = lr_kontakte[name]
+            lr = likelihood_ratio(distanz, k["sigma_arcsec"],
+                                 k["dichte_pro_arcsec2"])
+            lr_ausgabe[name] = lr
+            return lr >= k.get("schwelle", 1.0)
+        return distanz <= match_radius_arcsec
 
     for name, ref in bonus_referenzen.items():
         if ref is None or len(ref) == 0:
             continue
         distanz = naechste_distanz_arcsec(quellen, ref)
-        bonus_verworfen |= distanz <= match_radius_arcsec
+        bonus_verworfen |= getroffen_maske(name, distanz)
 
     for name, (ref, limit) in referenzen_mit_limit.items():
         if ref is None or len(ref) == 0:
             continue
         distanz = naechste_distanz_arcsec(quellen, ref)
-        getroffen = distanz <= match_radius_arcsec
+        getroffen = getroffen_maske(name, distanz)
         eng_match |= getroffen
         hell_genug = np.isfinite(best_mag) & (best_mag <= limit)
         luecke = ~getroffen & hell_genug
@@ -94,4 +136,5 @@ def analysiere_abgleich(
         "gruende": gruende,
         "eng_match": eng_match,
         "bonus_verworfen": bonus_verworfen,
+        "lr": lr_ausgabe,
     }

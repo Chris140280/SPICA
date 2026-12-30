@@ -10,7 +10,7 @@
 
 #define MyAppName "SPICA"
 #define MyAppFullName "SPICA - Survey Pipeline for Identifying Celestial Anomalies"
-#define MyAppVersion "0.5.3"
+#define MyAppVersion "0.6.0"
 #define MyAppPublisher "CHFDev - Christian Franke"
 #define MyAppURL "https://github.com/Chris140280/SPICA"
 #define MyAppExeName "SPICA.exe"

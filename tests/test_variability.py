@@ -81,3 +81,62 @@ def test_magnituden_werden_richtig_umgerechnet():
     ergebnis = analysiere_detektionen(t, cfg)
     assert ergebnis["baender"]["r"]["min"] == pytest.approx(17.5, abs=0.01)
     assert ergebnis["baender"]["r"]["max"] == pytest.approx(18.5, abs=0.01)
+
+
+def _detektionen_mit_fehler(mags_r, mag_fehler, filter_id=2):
+    """Detection-Tabelle inklusive psfFluxErr (fuer Signifikanztests)."""
+    mags = np.array(mags_r, dtype=float)
+    flux = 10 ** ((AB_ZP - mags) / 2.5)
+    # Gauss'sche Fehlerfortpflanzung: sigma_mag = (2.5/ln10) * sigma_flux/flux
+    flux_err = flux * np.array(mag_fehler, dtype=float) / (2.5 / np.log(10.0))
+    n = len(mags)
+    return Table({
+        "filterID": [filter_id] * n,
+        "obsTime": [56000.0 + i * 30.0 for i in range(n)],
+        "psfFlux": list(flux),
+        "psfFluxErr": list(flux_err),
+    })
+
+
+def test_signifikanzkennzahlen_werden_berechnet():
+    """chi²/Stetson-J erscheinen in den Bandergebnissen und obenauf."""
+    rng = np.random.default_rng(3)
+    mags = 18.0 + rng.normal(0.0, 0.02, 50)
+    t = _detektionen_mit_fehler(mags, [0.02] * 50)
+    cfg = SpicaConfig()
+    ergebnis = analysiere_detektionen(t, cfg)
+    band = ergebnis["baender"]["r"]
+    assert "chi2_red" in band and "chi2_p" in band and "stetson_j" in band
+    assert band["chi2_red"] == pytest.approx(1.0, abs=0.5)
+    assert 0.4 < band["stetson_j"] < 1.3
+    assert ergebnis["var_chi2"] > 0
+    assert ergebnis["var_stetson"] > 0
+
+
+def test_signifikanz_aktiviert_variabel_entscheidung():
+    """Kleine Streuung, aber viel zu kleine Fehler: chi² signifikant.
+
+    Default (Signifikanz aus) bleibt die Std-Entscheidung massgeblich;
+    mit aktivierter Signifikanz kippt das Urteil.
+    """
+    mags = [18.0, 18.05, 17.95, 18.04, 17.96, 18.03, 17.97, 18.02]
+    t = _detektionen_mit_fehler(mags, [0.005] * len(mags))
+    cfg = SpicaConfig()
+    ergebnis = analysiere_detektionen(t, cfg)
+    assert ergebnis["baender"]["r"]["std"] < 0.3  # Std allein: nicht variabel
+    assert ergebnis["baender"]["r"]["chi2_p"] < 0.01  # aber hochsignifikant
+    assert not ergebnis["variabel"]  # Default-Verhalten unveraendert
+
+    cfg2 = SpicaConfig(variabilitaet_signifikanz_aktiv=True)
+    ergebnis2 = analysiere_detektionen(t, cfg2)
+    assert ergebnis2["variabel"]
+
+
+def test_ohne_fehlerspalte_keine_signifikanz_aber_kein_absturz():
+    """Alte Detection-Tabellen ohne psfFluxErr laufen wie bisher."""
+    t = _detektionen([18.0, 18.01, 17.99, 18.0, 18.02, 17.98])
+    cfg = SpicaConfig()
+    ergebnis = analysiere_detektionen(t, cfg)
+    assert not ergebnis["variabel"]
+    assert np.isnan(ergebnis["baender"]["r"]["chi2_red"])
+    assert ergebnis["var_chi2"] == 0.0

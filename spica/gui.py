@@ -60,6 +60,11 @@ from .update import (geprueft_aktuellste_version, update_hinweis_text,
 from .backup import (backup_erstellen, backup_wiederherstellen,
                      verfuegbare_backups, datenbank_datei_ersetzen)
 from .exporter import export_csv, export_html, export_xml, export_pro_kachel
+from .evidenz import bewerte, EVIDENZ_VERSION
+from .followup import followup_paket
+from .gui_schutz import install as _gui_schutz_installieren
+
+_gui_schutz_installieren()  # Scrollbar-Re-Entranz-Sperre vor Widget-Erzeugung
 from .hilfe import KAPITEL
 from .gui_frames import FlowFrame, HilfeFrame, InfoFrame
 from .gui_common import (ASSETS, ERSTELLER, log, QueueHandler, _textbox_append,
@@ -129,6 +134,7 @@ _SORT_SCHLUESSEL = {
         c if ok else "·" for c, ok in [
             ("S", r["simbad_geprueft"]), ("G", r["gaia_geprueft"]),
             ("N", r["ned_geprueft"])]),
+    "evidenz": lambda r: bewerte(r)[0],
 }
 
 
@@ -169,6 +175,10 @@ class SpicaApp(ctk.CTk):
 
     def __init__(self):
         super().__init__()
+        # RecursionError in Tk-Callbacks (z. B. customtkinter-Scrollbars)
+        # protokollieren, statt die App zu beenden - der tkinter-Default-
+        # Handler wuerde selbst am erschöpften Stack scheitern.
+        self.report_callback_exception = self._callback_exception_behandeln
 
         self.config = SpicaConfig()
         richtung_logging_ein(self.config)
@@ -1050,6 +1060,10 @@ class SpicaApp(ctk.CTk):
             batch_frame, text="Export…", width=90, height=24,
             command=self._export_dialog)
         batch_frame.add(self.btn_export, padx=(12, 4))
+        self.btn_followup = ctk.CTkButton(
+            batch_frame, text="Follow-up…", width=95, height=24,
+            command=self._followup_export)
+        batch_frame.add(self.btn_followup, padx=4)
         self.btn_farb_diagramm = ctk.CTkButton(
             batch_frame, text="Farb-Diagramm", width=110, height=24,
             command=self._farb_diagramm_zeigen)
@@ -1059,9 +1073,20 @@ class SpicaApp(ctk.CTk):
             command=self._shortcut_dialog_oeffnen)
         batch_frame.add(self.btn_shortcuts, padx=(12, 4))
 
-        # Liste (Treeview)
-        listen_frame = ctk.CTkFrame(self.frame_kandidaten)
-        listen_frame.grid(row=3, column=0, sticky="nsew", padx=(8, 4), pady=8)
+        # Liste (Treeview). Die Huelle stoppt die Geometry-Propagation:
+        # Ohne sie koppelt die angeforderte Breite des Baums (die durch
+        # _baum_spalten_anpassen der tatsaechlichen Breite folgt) in die
+        # Spaltenverteilung des Parents zurueck und schaukelt sich zusammen
+        # mit der Detailspalte zu einer dauerhaften Layout-Oszillation auf.
+        listen_huelle = tk.Frame(self.frame_kandidaten)
+        listen_huelle.grid(row=3, column=0, sticky="nsew", padx=(8, 4), pady=8)
+        listen_huelle.grid_propagate(False)
+        listen_huelle.configure(width=1100, height=200)
+        listen_huelle.grid_rowconfigure(0, weight=1)
+        listen_huelle.grid_columnconfigure(0, weight=1)
+
+        listen_frame = ctk.CTkFrame(listen_huelle)
+        listen_frame.grid(row=0, column=0, sticky="nsew")
         listen_frame.grid_rowconfigure(0, weight=1)
         listen_frame.grid_columnconfigure(0, weight=1)
 
@@ -1082,7 +1107,8 @@ class SpicaApp(ctk.CTk):
                         foreground=fg, relief="flat")
         style.map("Treeview.Heading", background=[("active", heading_active)])
 
-        spalten = ("obj_id", "ra", "dec", "mag", "typ", "grund", "status", "geprueft")
+        spalten = ("obj_id", "ra", "dec", "mag", "typ", "grund", "status",
+                   "geprueft", "evidenz")
         self.baum = ttk.Treeview(listen_frame, columns=spalten,
                                  show="headings", selectmode="extended")
         self._spalten_titel = {}
@@ -1093,7 +1119,8 @@ class SpicaApp(ctk.CTk):
         for name, titel, breite in [
                 ("obj_id", "objID", 170), ("ra", "RA", 85), ("dec", "Dec", 85),
                 ("mag", "Mag", 55), ("typ", "Typ", 85), ("grund", "Grund", 150),
-                ("status", "Status", 80), ("geprueft", "Gepr. (S/G/N)", 90)]:
+                ("status", "Status", 80), ("geprueft", "Gepr. (S/G/N)", 90),
+                ("evidenz", "Evidenz", 60)]:
             self._spalten_titel[name] = titel
             self._spalten_original_breiten[name] = breite
             self.baum.heading(name, text=titel,
@@ -1111,9 +1138,19 @@ class SpicaApp(ctk.CTk):
         h_scrollbar.grid(row=1, column=0, sticky="ew")
         self.baum.bind("<<TreeviewSelect>>", self._bei_auswahl)
 
-        # Detailbereich
-        self.detail_frame = ctk.CTkFrame(self.frame_kandidaten)
-        self.detail_frame.grid(row=3, column=1, sticky="nsew", padx=(4, 8), pady=8)
+        # Detailbereich (ebenfalls mit Propagations-Huelle, s. Liste):
+        # Die angeforderte Breite des Detailinhalts haengt vom Umbruch der
+        # FlowFrames und der Wraplength der Labels ab und darf nicht in die
+        # Spaltenverteilung des Parents zurueckkoppeln.
+        detail_huelle = tk.Frame(self.frame_kandidaten)
+        detail_huelle.grid(row=3, column=1, sticky="nsew", padx=(4, 8), pady=8)
+        detail_huelle.grid_propagate(False)
+        detail_huelle.configure(width=380, height=200)
+        detail_huelle.grid_rowconfigure(0, weight=1)
+        detail_huelle.grid_columnconfigure(0, weight=1)
+
+        self.detail_frame = ctk.CTkFrame(detail_huelle)
+        self.detail_frame.grid(row=0, column=0, sticky="nsew")
         self.detail_frame.grid_columnconfigure(0, weight=1)
         self._detail_letzte_wrapbreite = None
         self.detail_frame.bind("<Configure>", self._detail_wrapper_anpassen)
@@ -1210,6 +1247,10 @@ class SpicaApp(ctk.CTk):
             review_frame, text="Wieder offen", width=110,
             command=lambda: self._review_setzen("offen"), state="disabled")
         review_frame.add(self.btn_offen, padx=6)
+        self.btn_protokoll = ctk.CTkButton(
+            review_frame, text="Protokoll", width=90,
+            command=lambda: self._protokoll_dialog(), state="disabled")
+        review_frame.add(self.btn_protokoll, padx=6)
 
         notiz_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         notiz_frame.grid(row=11, column=0, sticky="ew", padx=14, pady=(0, 12))
@@ -1306,11 +1347,12 @@ class SpicaApp(ctk.CTk):
             typ = "ausgedehnt" if row["erweitert"] else "Punkt"
             if row["variabel"]:
                 typ += "+var"
+            score, _komponenten = bewerte(row)
             self.baum.insert("", "end", iid=str(row["id"]), values=(
                 row["obj_id"], f"{row['ra']:.4f}", f"{row['dec']:.4f}",
                 f"{mag:.2f}" if mag is not None else "-",
                 typ, row["grund"] or "", row["mensch_status"] or "offen",
-                geprueft))
+                geprueft, f"{score:.0f}"))
             self._kandidaten_map[str(row["id"])] = row
 
         # Auswahl wiederherstellen, soweit die IDs noch in der Liste sind
@@ -1366,6 +1408,16 @@ class SpicaApp(ctk.CTk):
                 f"{flags}")
         # Eigenbewegung und TNS anfuegen, falls vorhanden
         extras = []
+        score, komponenten = bewerte(row)
+        extras.append(f"Evidenz-Score: {score:.0f}/100 (Definition v{EVIDENZ_VERSION})")
+        if komponenten:
+            extras.append("  " + "; ".join(
+                f"{k['name']} {k['punkte']:+.0f} ({k['begruendung']})"
+                for k in komponenten))
+        if "n_filter" in row.keys() and row["n_filter"]:
+            extras.append(f"PS1-Filter mit Detektionen: {row['n_filter']}")
+        if "ps1_infoflag" in row.keys() and row["ps1_infoflag"] is not None:
+            extras.append(f"PS1 objInfoFlag: {int(row['ps1_infoflag'])}")
         if row["pm_ra"] is not None and row["pm_dec"] is not None:
             import math
             pm_gesamt = math.hypot(row["pm_ra"], row["pm_dec"])
@@ -1396,6 +1448,7 @@ class SpicaApp(ctk.CTk):
         for btn in (self.cutout_button, self.var_button, self.lightcurve_button,
                     self.spektrum_button, self.btn_interessant,
                     self.btn_verwerfen, self.btn_offen, self.btn_notiz,
+                    self.btn_protokoll,
                     self.online_button, self.tns_button,
                     self.link_simbad, self.link_ned, self.link_legacy,
                     self.link_aladin):
@@ -1427,6 +1480,102 @@ class SpicaApp(ctk.CTk):
             self.ausgewaehlter_kandidat = frisch
             self._detail_anzeigen(frisch)
         self._kandidaten_laden()  # stellt die Auswahl selbst wieder her
+
+    def _protokoll_dialog(self):
+        """Review-Protokoll: Checkliste, Zweitpruefung, Verlauf und Kappa."""
+        import math
+        from .review import CHECKLISTE, checkliste_parsen, cohens_kappa
+
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        frisch = self.db.kandidat_nach_id(row["id"])
+        if frisch is not None:
+            row = frisch
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(f"Review-Protokoll: {row['obj_id']}")
+        dlg.geometry("540x620")
+        dlg.transient(self)
+
+        ctk.CTkLabel(dlg, text="Pruef-Checkliste",
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(
+            anchor="w", padx=16, pady=(12, 4))
+        gehakt = checkliste_parsen(
+            row["checkliste"] if "checkliste" in row.keys() else "")
+        checklist_vars = {}
+        for cid, text in CHECKLISTE:
+            var = ctk.BooleanVar(value=cid in gehakt)
+            checklist_vars[cid] = var
+            ctk.CTkCheckBox(dlg, text=text, variable=var).pack(
+                anchor="w", padx=20, pady=1)
+
+        def checkliste_speichern():
+            self.db.checkliste_setzen(
+                row["id"], [cid for cid, v in checklist_vars.items() if v.get()])
+            verlauf_laden()
+
+        ctk.CTkButton(dlg, text="Checkliste speichern",
+                      command=checkliste_speichern).pack(anchor="w", padx=16, pady=6)
+
+        # Zweitpruefung
+        ctk.CTkLabel(dlg, text="Zweitpruefung (unabhaengiger Reviewer)",
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(
+            anchor="w", padx=16, pady=(10, 4))
+        zweit_frame = ctk.CTkFrame(dlg, fg_color="transparent")
+        zweit_frame.pack(anchor="w", padx=16, fill="x")
+        status_var = ctk.StringVar(
+            value=row["zweit_status"] if row["zweit_status"] else "interessant")
+        ctk.CTkOptionMenu(zweit_frame, width=120,
+                          values=["interessant", "verworfen", "offen"],
+                          variable=status_var).pack(side="left", padx=(0, 6))
+        entry_pruefer = ctk.CTkEntry(zweit_frame, width=160,
+                                     placeholder_text="Name Zweitpruefer")
+        entry_pruefer.pack(side="left", padx=6)
+        if row["zweit_pruefer"]:
+            entry_pruefer.insert(0, row["zweit_pruefer"])
+
+        def zweit_speichern():
+            self.db.zweit_review_setzen(
+                row["id"], status_var.get(), entry_pruefer.get().strip())
+            verlauf_laden()
+
+        ctk.CTkButton(zweit_frame, text="Speichern",
+                      command=zweit_speichern).pack(side="left", padx=6)
+
+        # Verlauf (Audit-Trail) und Gesamt-Kappa
+        ctk.CTkLabel(dlg, text="Verlauf (Audit-Trail)",
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(
+            anchor="w", padx=16, pady=(10, 4))
+        verlauf_box = ctk.CTkTextbox(dlg, height=150, wrap="word")
+        verlauf_box.pack(padx=16, fill="both", expand=False)
+        kappa_label = ctk.CTkLabel(dlg, text="", wraplength=500,
+                                   justify="left", text_color=FARBE_GRAU)
+        kappa_label.pack(anchor="w", padx=16, pady=8)
+
+        def verlauf_laden():
+            eintraege = self.db.review_log_eintraege(row["id"])
+            verlauf_box.configure(state="normal")
+            verlauf_box.delete("1.0", "end")
+            for e in eintraege:
+                verlauf_box.insert(
+                    "end",
+                    f"{e['zeitpunkt']}  {e['aktion']:12s} "
+                    f"{e['pruefer'] or '-':14s} "
+                    f"{e['status_vorher'] or '-'} -> {e['status_nachher'] or '-'}"
+                    f"{('  | ' + e['notiz']) if e['notiz'] else ''}\n")
+            verlauf_box.configure(state="disabled")
+            paare = self.db.zweit_vergleiche()
+            kappa = cohens_kappa(paare)
+            if math.isfinite(kappa):
+                kappa_label.configure(
+                    text=f"Cohen's Kappa ueber alle Zweitpruefungen: "
+                         f"{kappa:.2f} (n={len(paare)})")
+            else:
+                kappa_label.configure(
+                    text=f"Cohen's Kappa: noch nicht auswertbar (n={len(paare)})")
+
+        verlauf_laden()
 
     def _notiz_speichern(self):
         row = self.ausgewaehlter_kandidat
@@ -1792,6 +1941,33 @@ class SpicaApp(ctk.CTk):
                 f"Export ({context['format']}): {ergebnis['n']} Kandidaten "
                 f"-> {ergebnis['ziel']}")
 
+    def _followup_export(self):
+        """Follow-up-Paket als Hintergrundjob erzeugen (Zielordner-Dialog)."""
+        ziel = filedialog.askdirectory(
+            title="Zielordner fuer das Follow-up-Paket waehlen")
+        if not ziel:
+            return
+
+        def job():
+            db = Datenbank(self.config.datenbank_pfad)
+            try:
+                return followup_paket(db, self.config, ziel)
+            finally:
+                db.close()
+
+        self._log_append("Follow-up-Paket wird erzeugt ...")
+        self._starte_hintergrundjob(job, "followup_fertig",
+                                    context={"ziel": ziel})
+
+    def _msg_followup_fertig(self, wert):
+        context, status, ergebnis = wert
+        if status == "fehler":
+            self._log_append(f"Follow-up-Paket fehlgeschlagen: {ergebnis}")
+            return
+        self._log_append(
+            f"Follow-up-Paket: {ergebnis['n']} Kandidaten "
+            f"({ergebnis['observatorium']}) -> {ergebnis['ordner']}")
+
     def _farb_diagramm_zeigen(self):
         rows = self.db.alle_kandidaten(nur_aktive=True)
         if not rows:
@@ -1921,6 +2097,7 @@ class SpicaApp(ctk.CTk):
             "update_download_fertig": self._msg_update_download_fertig,
             "backup_fertig": self._msg_backup_fertig,
             "export_fertig": self._msg_export_fertig,
+            "followup_fertig": self._msg_followup_fertig,
         }
 
     def _queue_polling(self):
@@ -2093,6 +2270,25 @@ class SpicaApp(ctk.CTk):
         else:
             self.dashboard_status.configure(
                 text="Backup fehlgeschlagen.", text_color=FARBE_FEHLER)
+
+    def _callback_exception_behandeln(self, exc, val, tb):
+        """Tk-Callback-Exceptions behandeln, ohne die App zu beenden.
+
+        tkinters Default-Handler gibt die Exception aus; bei einem
+        RecursionError scheitert bereits die Ausgabe am erschöpften Stack
+        und die App haengt. Wir loggen kurz und fahren fort.
+        """
+        import traceback
+        if isinstance(val, RecursionError):
+            try:
+                log.error("RecursionError im Tk-Callback abgefangen: %s", val)
+                self._log_append(
+                    "Interner GUI-Fehler (RecursionError) abgefangen - "
+                    "Details im Logfile. Die Aktion wurde uebersprungen.")
+            except Exception:
+                pass
+            return
+        traceback.print_exception(exc, val, tb)
 
     # ------------------------------------------------------------- Ende
 

@@ -53,7 +53,7 @@ class QuellAusfallError(Exception):
 
 # Nur die benoetigten Spalten uebertragen (reduziert Datenmenge massiv)
 SPALTEN = [
-    "objID", "raMean", "decMean", "nDetections",
+    "objID", "raMean", "decMean", "nDetections", "objInfoFlag",
     "gMeanPSFMag", "rMeanPSFMag", "iMeanPSFMag",
     "gMeanPSFMagErr", "rMeanPSFMagErr", "iMeanPSFMagErr",
     "gMeanKronMag", "rMeanKronMag", "iMeanKronMag",
