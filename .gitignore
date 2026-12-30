@@ -14,6 +14,9 @@ installer/
 # SPICA-Daten (lokale Datenbank, Cutouts, Reports)
 data/
 
+# Lokale Dokumente (nur lokal, nicht ins Git)
+docs/
+
 # Einmal-Testdateien
 _probe.py
 _test_cutout.jpg
