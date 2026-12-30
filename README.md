@@ -63,8 +63,6 @@ Siehe [Installation aus dem Quellcode](#installation-aus-dem-quellcode).
 - **Tk-Dialoge nur im GUI-Thread** (Lichtkurven-/Spektrum-Export); neue Module
   `gui_common.py`/`gui_frames.py`; `crawler.py` in Teilschritte zerlegt
 - **DB-Index** `idx_kandidaten_pixel` für schnellere Listenabfragen
-- **Programmbeschreibung für das MPE** (wissenschaftlicher Stil, EN/DE) unter
-  `docs/SPICA_Programmbeschreibung_MPE.pdf`
 
 **Version 0.5.2** – Linux-Unterstützung und universelle Debian-Pakete:
 
