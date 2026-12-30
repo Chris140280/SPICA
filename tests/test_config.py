@@ -26,6 +26,12 @@ def test_windows_pfad_mit_localappdata(monkeypatch, tmp_path):
     assert benutzer_daten_ordner() == tmp_path / "SPICA"
 
 
+def test_daten_ordner_env_override(monkeypatch, tmp_path):
+    """SPICA_DATA_DIR ueberschreibt alle Plattform-Defaults (fuer Test-Builds)."""
+    monkeypatch.setenv("SPICA_DATA_DIR", str(tmp_path / "eigener_ordner"))
+    assert benutzer_daten_ordner() == tmp_path / "eigener_ordner"
+
+
 def test_windows_pfad_fallback(monkeypatch):
     _als_windows(monkeypatch)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)

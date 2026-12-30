@@ -31,6 +31,11 @@ def test_schema_hat_alle_spalten(db):
         assert name in spalten, f"Spalte {name} fehlt"
 
 
+def test_index_pixel_vorhanden(db):
+    indizes = {r["name"] for r in db.conn.execute("PRAGMA index_list(kandidaten)")}
+    assert "idx_kandidaten_pixel" in indizes
+
+
 def test_batch_insert_und_duplikat(db):
     neu, bestehend = db.kandidat_einfuegen_batch(
         [_eintrag("100"), _eintrag("101")])

@@ -9,15 +9,15 @@ und **NED** abgleicht. Alles, was in keinem erreichbaren Referenzkatalog steht,
 wird als Kandidat in einer lokalen SQLite-Datenbank gespeichert – inklusive
 Vorschaubildern (Cutouts) für die visuelle Prüfung.
 
-## Fertige Pakete (Release 0.5.2)
+## Fertige Pakete (Release 0.5.3)
 
 Fertig installierbare Pakete gibt es auf der [Release-Seite](https://github.com/Chris140280/SPICA/releases/latest):
 
 | Paket | Plattform | Voraussetzungen |
 |---|---|---|
-| `SPICA-Setup-0.5.2.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
-| `spica_0.5.2_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
-| `spica_0.5.2_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
+| `SPICA-Setup-0.5.3.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
+| `spica_0.5.3_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
+| `spica_0.5.3_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
 
 ### Windows
 
@@ -27,9 +27,9 @@ Abhängigkeiten und legt Startmenü-/Desktop-Verknüpfungen an.
 ### Linux (Debian, Ubuntu, Mint, Raspberry Pi OS)
 
 ```bash
-sudo dpkg -i spica_0.5.2_universal_amd64.deb    # x86-64
+sudo dpkg -i spica_0.5.3_universal_amd64.deb    # x86-64
 # bzw. auf dem Raspberry Pi 4/5:
-sudo dpkg -i spica_0.5.2_universal_arm64.deb    # ARM64
+sudo dpkg -i spica_0.5.3_universal_arm64.deb    # ARM64
 
 spica        # grafische Oberfläche
 spica-cli    # Kommandozeile (scan, verify, status, report, ...)
@@ -44,6 +44,27 @@ unter `~/.local/share/spica`. Deinstallation: `sudo dpkg -r spica`.
 ### Aus dem Quellcode
 
 Siehe [Installation aus dem Quellcode](#installation-aus-dem-quellcode).
+
+**Version 0.5.3** – Bedienbarkeit, Export und adaptive Oberfläche:
+
+- **Export als Hintergrundjob** mit Streaming-Schreibern: die GUI bleibt bei
+  großen Kandidatenlisten reaktionsfähig; optional eine Datei pro HEALPix-Kachel
+  (plus Index) statt einer Riesendatei
+- **Adaptive Oberfläche:** umbrechendes Button-Layout (FlowFrame), Treeview mit
+  horizontaler Scrollbar und proportionaler Spaltenskalierung, adaptive
+  Detailbreite, Mindestfenstergröße 1000×640
+- **Shortcut-Übersicht** hinter eigenem Button und auf F1; Export-Dialog merkt
+  sich die letzte Auswahl; sauberes Beenden mit Worker-Join
+- **SPICA_DATA_DIR:** Umgebungsvariable überschreibt den Benutzerdaten-Ordner
+  (praktisch für Test-Builds)
+- **Katalog-Helfer:** VOTable-Einheit "h" (Stunden) wird bei Winkel-Zielen als
+  hourangle interpretiert (1 h = 15°); Warnung bei fehlender Einheiten-Info nur
+  noch einmal pro Spalte
+- **Tk-Dialoge nur im GUI-Thread** (Lichtkurven-/Spektrum-Export); neue Module
+  `gui_common.py`/`gui_frames.py`; `crawler.py` in Teilschritte zerlegt
+- **DB-Index** `idx_kandidaten_pixel` für schnellere Listenabfragen
+- **Programmbeschreibung für das MPE** (wissenschaftlicher Stil, EN/DE) unter
+  `docs/SPICA_Programmbeschreibung_MPE.pdf`
 
 **Version 0.5.2** – Linux-Unterstützung und universelle Debian-Pakete:
 
@@ -278,7 +299,7 @@ astropy-Hook an `pytest.importorskip`).
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
-Ergebnis: `installer\SPICA-Setup-0.5.2.exe` – installiert das komplette
+Ergebnis: `installer\SPICA-Setup-0.5.3.exe` – installiert das komplette
 Onedir-Paket, legt Startmenü-/Desktop-Verknüpfungen an und zeigt die GPL-Lizenz
 vor der Installation an. Die Datenbank `data\spica.db` wird beim ersten Start
 neben der EXE angelegt.

@@ -268,10 +268,16 @@ def _ist_windows() -> bool:
 def benutzer_daten_ordner() -> Path:
     """Benutzer-Schreibverzeichnis fuer SPICA-Daten (DB, Logs, Cutouts...).
 
+    Ueberschreiben per Umgebungsvariable SPICA_DATA_DIR (z. B. fuer
+    Test-Builds, die nicht das Verzeichnis der installierten App teilen
+    sollen). Sonst:
     Windows: %LOCALAPPDATA%\\SPICA (Fallback ~/AppData/Local/SPICA).
     Linux/macOS: $XDG_DATA_HOME/spica bzw. ~/.local/share/spica
     (XDG Base Directory Specification).
     """
+    override = os.environ.get("SPICA_DATA_DIR")
+    if override:
+        return Path(override)
     if _ist_windows():
         local = os.environ.get("LOCALAPPDATA")
         if local:

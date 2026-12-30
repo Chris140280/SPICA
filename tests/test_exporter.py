@@ -149,3 +149,68 @@ def test_datenbank_datei_ersetzen_identisch(tmp_path):
     db = tmp_path / "gleich.db"
     _mini_db(db, "x")
     assert datenbank_datei_ersetzen(str(db), str(db)) is True
+
+
+# --- Export pro Kachel -----------------------------------------------------
+
+def test_gruppiere_nach_kachel():
+    from spica.exporter import gruppiere_nach_kachel
+    rows = [_zeile(obj_id="a", pixel_id=1), _zeile(obj_id="b", pixel_id=1),
+            _zeile(obj_id="c", pixel_id=2), _zeile(obj_id="d", pixel_id=None)]
+    gruppen = gruppiere_nach_kachel(rows)
+    assert set(gruppen) == {1, 2, None}
+    assert len(gruppen[1]) == 2
+    assert len(gruppen[2]) == 1
+    assert len(gruppen[None]) == 1
+
+
+def test_export_pro_kachel_csv(tmp_path):
+    from spica.exporter import export_pro_kachel
+    rows = [_zeile(obj_id="a", pixel_id=3519), _zeile(obj_id="b", pixel_id=3519),
+            _zeile(obj_id="c", pixel_id=7), _zeile(obj_id="d", pixel_id=None)]
+    ordner = tmp_path / "export"
+    dateien = export_pro_kachel(rows, ordner, "csv")
+
+    namen = sorted(p.name for p in dateien)
+    assert namen == ["index.csv", "kachel_3519.csv", "kachel_7.csv",
+                     "ohne_kachel.csv"]
+    # Kachel 3519 enthaelt 2 Kandidaten + Kopfzeile
+    with open(ordner / "kachel_3519.csv", newline="", encoding="utf-8") as f:
+        daten = list(csv.reader(f))
+    assert len(daten) == 3
+    assert daten[1][0] == "a" and daten[2][0] == "b"
+    # Index listet Kacheln mit Anzahlen
+    with open(ordner / "index.csv", newline="", encoding="utf-8") as f:
+        index = list(csv.reader(f))
+    assert index[0] == ["Kachel", "Anzahl", "Datei"]
+    assert ["3519", "2", "kachel_3519.csv"] in index
+    assert ["7", "1", "kachel_7.csv"] in index
+    assert ["", "1", "ohne_kachel.csv"] in index
+
+
+def test_export_pro_kachel_html_und_xml(tmp_path):
+    from spica.exporter import export_pro_kachel
+    rows = [_zeile(obj_id="a", pixel_id=3519), _zeile(obj_id="b", pixel_id=7)]
+
+    ordner_html = tmp_path / "html"
+    dateien = export_pro_kachel(rows, ordner_html, "html")
+    assert (ordner_html / "kachel_3519.html").exists()
+    assert (ordner_html / "kachel_7.html").exists()
+    assert (ordner_html / "index.csv").exists()
+    inhalt = (ordner_html / "kachel_3519.html").read_text(encoding="utf-8")
+    assert "Kachel 3519" in inhalt and "a" in inhalt
+    assert len(dateien) == 3  # 2 Kachel-Dateien + Index
+
+    ordner_xml = tmp_path / "xml"
+    export_pro_kachel(rows, ordner_xml, "xml")
+    baum = ET.parse(ordner_xml / "kachel_3519.xml")
+    wurzel = baum.getroot()
+    assert wurzel.tag == "spica"
+    assert wurzel.find("kandidaten").get("anzahl") == "1"
+
+
+def test_export_pro_kachel_leer(tmp_path):
+    """Ohne Kandidaten wird nur der Index geschrieben (mit Kopfzeile)."""
+    from spica.exporter import export_pro_kachel
+    dateien = export_pro_kachel([], tmp_path / "leer", "csv")
+    assert [p.name for p in dateien] == ["index.csv"]

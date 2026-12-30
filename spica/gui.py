@@ -28,6 +28,7 @@ Tabs:
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import json
 import logging
 import logging.handlers
 import queue
@@ -58,11 +59,77 @@ from .update import (geprueft_aktuellste_version, update_hinweis_text,
                      update_herunterladen, update_helper_skript_erstellen)
 from .backup import (backup_erstellen, backup_wiederherstellen,
                      verfuegbare_backups, datenbank_datei_ersetzen)
-from .exporter import export_csv, export_html, export_xml
-from .hilfe import KAPITEL, kapitel_finden
+from .exporter import export_csv, export_html, export_xml, export_pro_kachel
+from .hilfe import KAPITEL
+from .gui_frames import FlowFrame, HilfeFrame, InfoFrame
+from .gui_common import (ASSETS, ERSTELLER, log, QueueHandler, _textbox_append,
+                         POLL_INTERVALL_MS, SCANMAP_TICK_MS,
+                         SCANMAP_TICK_LEERLAUF_MS, SCANMAP_STATUS_INTERVALL_S,
+                         START_VERZOEGERUNG_MS, BEENDEN_NACH_UPDATE_MS,
+                         SCANMAP_BREITE, SCANMAP_HOEHE, FARBE_WARNUNG,
+                         FARBE_FEHLER, FARBE_FEHLER_HOVER, FARBE_GRAU,
+                         FARBE_NAV_AKTIV, FARBE_NAV_INAKTIV)
 
-ASSETS = Path(__file__).resolve().parent.parent / "assets"
-ERSTELLER = "CHFDev \u2013 Christian Franke"
+
+TABS = ("dashboard", "scan", "kandidaten", "hilfe", "info")
+
+
+def _fensterzustand_pfad(config: SpicaConfig) -> Path:
+    """Ablageort des Fensterzustands: neben der Datenbank."""
+    return Path(config.datenbank_pfad).resolve().parent / "fensterzustand.json"
+
+
+def lade_fensterzustand(config: SpicaConfig) -> dict:
+    """Liest den gespeicherten Fensterzustand (Geometrie, letzter Tab)."""
+    try:
+        with open(_fensterzustand_pfad(config), encoding="utf-8") as f:
+            daten = json.load(f)
+        return daten if isinstance(daten, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def speichere_fensterzustand(config: SpicaConfig, daten: dict) -> None:
+    """Speichert den Fensterzustand; Fehler (z. B. read-only) sind nicht fatal."""
+    try:
+        pfad = _fensterzustand_pfad(config)
+        pfad.parent.mkdir(parents=True, exist_ok=True)
+        with open(pfad, "w", encoding="utf-8") as f:
+            json.dump(daten, f)
+    except OSError:
+        pass
+
+
+def _fensterzustand_aktualisieren(config: SpicaConfig, **kwargs) -> None:
+    """Mergezt Werte in den gespeicherten Fensterzustand (bestehende
+    Schluessel wie Geometrie/Tab bleiben erhalten)."""
+    daten = lade_fensterzustand(config)
+    daten.update(kwargs)
+    speichere_fensterzustand(config, daten)
+
+
+def _listen_mag(row) -> float:
+    """Angeigte Magnitude einer Kandidatenzeile (r, sonst g, sonst i)."""
+    for schluessel in ("mag_r", "mag_g", "mag_i"):
+        if row[schluessel] is not None:
+            return row[schluessel]
+    return float("inf")
+
+
+_SORT_SCHLUESSEL = {
+    "obj_id": lambda r: str(r["obj_id"]),
+    "ra": lambda r: r["ra"] if r["ra"] is not None else 0.0,
+    "dec": lambda r: r["dec"] if r["dec"] is not None else 0.0,
+    "mag": _listen_mag,
+    "typ": lambda r: ("ausgedehnt" if r["erweitert"] else "Punkt")
+                     + ("+var" if r["variabel"] else ""),
+    "grund": lambda r: r["grund"] or "",
+    "status": lambda r: r["mensch_status"] or "offen",
+    "geprueft": lambda r: "".join(
+        c if ok else "·" for c, ok in [
+            ("S", r["simbad_geprueft"]), ("G", r["gaia_geprueft"]),
+            ("N", r["ned_geprueft"])]),
+}
 
 
 def richtung_logging_ein(config: SpicaConfig):
@@ -87,34 +154,19 @@ def richtung_logging_ein(config: SpicaConfig):
         logger.warning("Logdatei nicht schreibbar: %s", e)
 
 
-class QueueHandler(logging.Handler):
-    """Leitet Log-Eintraege in eine Queue (fuer die GUI-Logansicht)."""
-
-    def __init__(self, q: queue.Queue):
-        super().__init__()
-        self.q = q
-
-    def emit(self, record):
-        self.q.put(("log", self.format(record)))
-
-
-def _textbox_append(box, zeile: str, max_lines: int | None = None):
-    """Haengt eine Zeile an eine read-only Textbox an (mit Auto-Scroll).
-
-    Bei max_lines werden aelteste Zeilen entfernt, damit die Box bei
-    langen Laeufen nicht unbounded waechst.
-    """
-    box.configure(state="normal")
-    box.insert("end", zeile + "\n")
-    if max_lines:
-        zeilen = int(box.index("end-1c").split(".")[0])
-        if zeilen > max_lines:
-            box.delete("1.0", f"{zeilen - max_lines + 500}.0")
-    box.see("end")
-    box.configure(state="disabled")
-
-
 class SpicaApp(ctk.CTk):
+    """Hauptfenster der SPICA-GUI."""
+
+    SHORTCUT_UEBERSICHT = [
+        ("F1", "Diese Shortcut-Uebersicht oeffnen"),
+        ("F5", "Ansicht neu laden (Dashboard-Statistik bzw. Kandidatenliste)"),
+        ("Strg+F", "Kandidaten-Tab oeffnen und Suchfeld fokussieren"),
+        ("Escape", "Offene Dialog-Fenster schliessen"),
+        ("Enter", "In der Liste: Details der fokussierten Zeile anzeigen"),
+        ("Entf", "In der Liste: ausgewaehlten Kandidaten verwerfen (reversibel)"),
+        ("Pfeiltasten", "In der Liste: Auswahl bewegen (Details folgen automatisch)"),
+    ]
+
     def __init__(self):
         super().__init__()
 
@@ -131,23 +183,24 @@ class SpicaApp(ctk.CTk):
         self._aktive_tab = "dashboard"
         self._kandidaten_map = {}
         self._update_dlg = None  # offenes Update-Dialogfenster (Duplikat-Schutz)
-        self._hilfe_aktuelles_kapitel = None  # zuletzt gezeigtes Hilfe-Kapitel
 
         # Zustand der Scan-Animation (Dashboard rechts)
-        self.SCANMAP_BREITE = 512
-        self.SCANMAP_HOEHE = 256
         self._scanmap_raster = None      # Kachel-ID je Bildpixel (lazy)
-        self._scanmap_nside = None       # nside, fuer das das Raster gilt
+        self._scanmap_raster_key = None  # (nside, breite, hoehe) des Rasters
+        self._scanmap_render_breite = SCANMAP_BREITE   # aktuelle Rendergroesse
+        self._scanmap_render_hoehe = SCANMAP_HOEHE
+        self._scanmap_resize_timer = None
         self._scanmap_basis = None       # eingefärbtes Basisbild (numpy)
         self._scanmap_zentren = []       # (ra, dec) der Kandidaten-Kacheln
         self._scanmap_ref = None         # PhotoImage-Referenz gegen GC
         self._scanmap_phase = 0.0        # Sweep-Position
         self._scanmap_phase_marker = 0.0  # Puls-Phase der Kandidaten-Marker
         self._scanmap_letzter_refresh = 0.0
+        self._scanmap_letzter_status_text = ""
 
         self.title("SPICA \u2013 Survey Pipeline for Identifying Celestial Anomalies")
         self.geometry("1280x800")
-        self.minsize(1100, 680)
+        self.minsize(1000, 640)
 
         icon_pfad = ASSETS / "spica_icon_256.png"
         if icon_pfad.exists():
@@ -161,18 +214,25 @@ class SpicaApp(ctk.CTk):
         self._baue_dashboard()
         self._baue_scan()
         self._baue_kandidaten()
-        self._baue_hilfe()
-        self._baue_info()
-        self._zeige("dashboard")
+        self.frame_hilfe = HilfeFrame(self)
+        self.frame_info = InfoFrame(self)
 
-        self.after(100, self._queue_polling)
+        # Fensterzustand (Geometrie + letzter Tab) wiederherstellen
+        zustand = lade_fensterzustand(self.config)
+        if zustand.get("geometrie"):
+            self.geometry(zustand["geometrie"])
+        tab = zustand.get("tab")
+        self._zeige(tab if tab in TABS else "dashboard")
+
+        self._richte_shortcuts_ein()
+        self.after(POLL_INTERVALL_MS, self._queue_polling)
         self.protocol("WM_DELETE_WINDOW", self._beenden)
 
         # Scan-Animation auf dem Dashboard (eigener, leichter Tick)
-        self.after(200, self._scanmap_tick)
+        self.after(SCANMAP_TICK_MS, self._scanmap_tick)
 
         # Auto-Backup + Update-Check beim Start (in Background-Thread)
-        self.after(500, self._auto_backup_und_update_check)
+        self.after(START_VERZOEGERUNG_MS, self._auto_backup_und_update_check)
 
     # ------------------------------------------------------------------ UI
 
@@ -193,7 +253,7 @@ class SpicaApp(ctk.CTk):
             row=1, column=0, padx=20, pady=(0, 2))
         ctk.CTkLabel(self.sidebar,
                      text="Survey Pipeline for Identifying\nCelestial Anomalies",
-                     font=ctk.CTkFont(size=10), text_color="gray",
+                     font=ctk.CTkFont(size=10), text_color=FARBE_GRAU,
                      justify="center").grid(
             row=2, column=0, padx=12, pady=(0, 18))
 
@@ -210,7 +270,7 @@ class SpicaApp(ctk.CTk):
             self.nav_buttons[key] = btn
 
         ctk.CTkLabel(self.sidebar, text=f"v{__version__}\n{ERSTELLER}",
-                     font=ctk.CTkFont(size=10), text_color="gray",
+                     font=ctk.CTkFont(size=10), text_color=FARBE_GRAU,
                      justify="center").grid(row=8, column=0, padx=10, pady=16)
 
     def _zeige(self, key: str):
@@ -225,15 +285,94 @@ class SpicaApp(ctk.CTk):
             else:
                 frame.grid_remove()
         for name, btn in self.nav_buttons.items():
-            btn.configure(fg_color=("#3b8ed0", "#1f6aa5") if name == key
-                          else ("#3a3a3a", "#2b2b2b"))
+            btn.configure(fg_color=FARBE_NAV_AKTIV if name == key
+                          else FARBE_NAV_INAKTIV)
         if key == "dashboard":
             self._aktualisiere_dashboard()
         elif key == "kandidaten":
             self._kandidaten_laden()
         elif key == "hilfe":
-            self._hilfe_kapitel_zeigen(
-                self._hilfe_aktuelles_kapitel or KAPITEL[0]["id"])
+            self.frame_hilfe.kapitel_zeigen(
+                self.frame_hilfe.aktuelles_kapitel or KAPITEL[0]["id"])
+
+    # ---------------------------------------------------------- Shortcuts
+
+    def _richte_shortcuts_ein(self):
+        """Tastaturbedienung fuer den Review-Workflow.
+
+        Bindings am Hauptfenster gelten fuer alle Kind-Widgets (der
+        Fenstertoplevel steht in deren Bindtags); Escape zusaetzlich global,
+        damit es auch in modalen Dialogen greift.
+        """
+        self.bind("<F1>", lambda _e: self._shortcut_dialog_oeffnen())
+        self.bind("<F5>", lambda _e: self._shortcut_aktualisieren())
+        self.bind("<Control-f>", lambda _e: self._shortcut_suche_fokussieren())
+        self.bind_all("<Escape>", lambda _e: self._shortcut_dialog_schliessen())
+        self.baum.bind("<Return>", lambda _e: self._shortcut_details_zeigen())
+        self.baum.bind("<Delete>", lambda _e: self._shortcut_verwerfen())
+
+    def _shortcut_aktualisieren(self):
+        """F5: aktuelle Ansicht neu laden."""
+        if self._aktive_tab == "kandidaten":
+            self._kandidaten_laden()
+        elif self._aktive_tab == "dashboard":
+            self._aktualisiere_dashboard()
+
+    def _shortcut_suche_fokussieren(self):
+        """Strg+F: Kandidaten-Tab oeffnen und Suchfeld fokussieren."""
+        self._zeige("kandidaten")
+        self.entry_suche.focus_set()
+
+    def _shortcut_dialog_schliessen(self):
+        """Escape: offene Dialog-Fenster schliessen."""
+        for kind in self.winfo_children():
+            if isinstance(kind, ctk.CTkToplevel) and kind.winfo_exists():
+                kind.destroy()
+
+    def _shortcut_details_zeigen(self):
+        """Enter in der Liste: Details der fokussierten Zeile anzeigen."""
+        iid = self.baum.focus()
+        if not iid:
+            auswahl = self.baum.selection()
+            iid = auswahl[0] if auswahl else None
+        if not iid:
+            return
+        row = self._kandidaten_map.get(iid)
+        if row is not None:
+            self.ausgewaehlter_kandidat = row
+            self._detail_anzeigen(row)
+
+    def _shortcut_verwerfen(self):
+        """Entf in der Liste: ausgewaehlten Kandidaten verwerfen (reversibel)."""
+        row = self.ausgewaehlter_kandidat
+        if row is None:
+            return
+        self._log_append(f"Per Entf-Taste verworfen: {row['obj_id']}")
+        self._review_setzen("verworfen")
+
+    def _shortcut_dialog_oeffnen(self):
+        """Oeffnet die Uebersicht der Tastatur-Shortcuts als Dialog.
+
+        Escape schliesst ihn ueber das globale Binding
+        (_shortcut_dialog_schliessen) wieder.
+        """
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Tastatur-Shortcuts")
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(dlg, text="Tastatur-Shortcuts",
+                     font=ctk.CTkFont(size=18, weight="bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=20, pady=(16, 10))
+        for i, (taste, beschreibung) in enumerate(self.SHORTCUT_UEBERSICHT, start=1):
+            ctk.CTkLabel(dlg, text=taste, anchor="w",
+                         font=ctk.CTkFont(weight="bold")).grid(
+                row=i, column=0, sticky="w", padx=(20, 12), pady=3)
+            ctk.CTkLabel(dlg, text=beschreibung, anchor="w", justify="left",
+                         wraplength=360).grid(
+                row=i, column=1, sticky="w", padx=(0, 20), pady=3)
+        ctk.CTkButton(dlg, text="Schliessen", command=dlg.destroy).grid(
+            row=len(self.SHORTCUT_UEBERSICHT) + 1, column=0, columnspan=2, pady=14)
 
     # ---------------------------------------------------------- Dashboard
 
@@ -264,33 +403,33 @@ class SpicaApp(ctk.CTk):
             self.stats_labels[schluessel] = lbl
         self.stats_frame.grid_columnconfigure(1, weight=1)
 
-        aktionen = ctk.CTkFrame(self.frame_dashboard, fg_color="transparent")
-        aktionen.grid(row=2, column=0, sticky="w", padx=8, pady=16)
-        ctk.CTkButton(aktionen, text="Aktualisieren",
-                      command=self._aktualisiere_dashboard).grid(
-            row=0, column=0, padx=(0, 8))
-        ctk.CTkButton(aktionen, text="Report erzeugen",
-                      command=self._report_erzeugen).grid(row=0, column=1, padx=8)
-        ctk.CTkButton(aktionen, text="Konfiguration",
-                      command=self._config_editor_oeffnen).grid(row=0, column=2, padx=8)
-        ctk.CTkButton(aktionen, text="Update pruefen",
-                      command=self._update_pruefen).grid(row=0, column=3, padx=8)
-        ctk.CTkButton(aktionen, text="Backup erstellen",
-                      command=self._backup_erstellen).grid(row=0, column=4, padx=8)
-        ctk.CTkButton(aktionen, text="DB wiederherstellen…",
-                      command=self._db_wiederherstellen).grid(row=0, column=5, padx=8)
+        aktionen = FlowFrame(self.frame_dashboard, fg_color="transparent")
+        aktionen.grid(row=2, column=0, sticky="ew", padx=8, pady=16)
+        aktionen.add(ctk.CTkButton(aktionen, text="Aktualisieren",
+                                   command=self._aktualisiere_dashboard),
+                     padx=(0, 8))
+        aktionen.add(ctk.CTkButton(aktionen, text="Report erzeugen",
+                                   command=self._report_erzeugen), padx=8)
+        aktionen.add(ctk.CTkButton(aktionen, text="Konfiguration",
+                                   command=self._config_editor_oeffnen), padx=8)
+        aktionen.add(ctk.CTkButton(aktionen, text="Update pruefen",
+                                   command=self._update_pruefen), padx=8)
+        aktionen.add(ctk.CTkButton(aktionen, text="Backup erstellen",
+                                   command=self._backup_erstellen), padx=8)
+        aktionen.add(ctk.CTkButton(aktionen, text="DB wiederherstellen…",
+                                   command=self._db_wiederherstellen), padx=8)
 
         verify_frame = ctk.CTkFrame(aktionen, fg_color="transparent")
-        verify_frame.grid(row=0, column=6, padx=8)
         ctk.CTkLabel(verify_frame, text="Verify-Limit:").grid(row=0, column=0)
         self.entry_verify_limit = ctk.CTkEntry(verify_frame, width=70)
         self.entry_verify_limit.insert(0, "200")
         self.entry_verify_limit.grid(row=0, column=1, padx=6)
         ctk.CTkButton(verify_frame, text="SIMBAD-Nachpruefung starten",
                       command=self._verify_starten).grid(row=0, column=2)
+        aktionen.add(verify_frame, padx=8)
 
         self.dashboard_status = ctk.CTkLabel(self.frame_dashboard, text="",
-                                             text_color="gray")
+                                             text_color=FARBE_GRAU)
         self.dashboard_status.grid(row=3, column=0, sticky="w", padx=8, pady=8)
 
         # Unterer Bereich zweigeteilt: Live-Log links, Scan-Animation rechts
@@ -321,6 +460,7 @@ class SpicaApp(ctk.CTk):
         self.scanmap_label = tk.Label(unten, bg="#2b2b2b",
                                       highlightthickness=0)
         self.scanmap_label.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
+        self.scanmap_label.bind("<Configure>", self._scanmap_label_resize)
 
         # Legende + Statuszeile unter der Karte
         legende = ctk.CTkFrame(unten, fg_color="transparent")
@@ -335,7 +475,7 @@ class SpicaApp(ctk.CTk):
             ctk.CTkLabel(legende, text=text, font=ctk.CTkFont(size=11)).grid(
                 row=0, column=i * 2 + 1, padx=(0, 8))
         self.scanmap_status = ctk.CTkLabel(
-            unten, text="", text_color="gray", font=ctk.CTkFont(size=11))
+            unten, text="", text_color=FARBE_GRAU, font=ctk.CTkFont(size=11))
         self.scanmap_status.grid(row=3, column=1, sticky="w", padx=(4, 0))
 
     def _aktualisiere_dashboard(self):
@@ -351,31 +491,72 @@ class SpicaApp(ctk.CTk):
 
     # ------------------------------------------------------ Scan-Animation
 
+    def _scanmap_label_resize(self, event):
+        """Plant bei Groessenaenderung des Labels ein Neu-Rendern (entprellt).
+
+        Die Himmelskarte behaelt ihr 2:1-Seitenverhaeltnis (RA 360 / DEC 180);
+        das Bild wird in der Label-Flaeche zentriert dargestellt.
+        """
+        if event.width < 50 or event.height < 50:
+            return  # noch nicht gemappt oder minimiert
+        if event.width / event.height > 2.0:
+            hoehe = event.height
+            breite = hoehe * 2
+        else:
+            breite = event.width
+            hoehe = max(1, event.width // 2)
+        if (abs(breite - self._scanmap_render_breite) < 24
+                and abs(hoehe - self._scanmap_render_hoehe) < 24):
+            return  # Aenderung zu klein, kein Neu-Rendern noetig
+        self._scanmap_render_breite = breite
+        self._scanmap_render_hoehe = hoehe
+        if self._scanmap_resize_timer is not None:
+            try:
+                self.after_cancel(self._scanmap_resize_timer)
+            except Exception:
+                pass
+        self._scanmap_resize_timer = self.after(300, self._scanmap_groesse_uebernehmen)
+
+    def _scanmap_groesse_uebernehmen(self):
+        """Invalidiert die Raster-Caches, damit neu in der Zielgroesse
+        gerendert wird (wird entprellt aus _scanmap_label_resize aufgerufen)."""
+        self._scanmap_resize_timer = None
+        self._scanmap_raster = None
+        self._scanmap_raster_key = None
+        self._scanmap_basis = None
+        self._scanmap_letzter_refresh = 0.0  # Kachelstatus neu laden
+
     def _scanmap_tick(self):
-        """Leichter Tick fuer die Dashboard-Karte (alle ~120 ms)."""
+        """Tick fuer die Dashboard-Karte; im Leerlauf gedrosselt."""
         try:
             if self._aktive_tab == "dashboard" and self.winfo_exists():
                 self._scanmap_frame_zeichnen()
         except Exception:
             pass  # Animation darf die GUI nie zum Absturz bringen
-        self.after(120, self._scanmap_tick)
+        # Nur bei aktivem Scan oder vorhandenen Kandidaten-Markern schnell
+        # takten, sonst CPU schonen.
+        aktiv = (bool(self.worker and self.worker.is_alive())
+                 or bool(self._scanmap_zentren))
+        self.after(SCANMAP_TICK_MS if aktiv else SCANMAP_TICK_LEERLAUF_MS,
+                   self._scanmap_tick)
 
     def _scanmap_frame_zeichnen(self):
         """Zeichnet ein Animations-Frame: Basisbild + optional Radar-Sweep."""
         scan_aktiv = bool(self.worker and self.worker.is_alive())
         nside = self.config.nside
 
-        # Raster lazy aufbauen (bei nside-Wechsel neu)
-        if self._scanmap_raster is None or self._scanmap_nside != nside:
+        # Raster lazy aufbauen (bei nside- oder Groessenwechsel neu)
+        raster_key = (nside, self._scanmap_render_breite, self._scanmap_render_hoehe)
+        if self._scanmap_raster is None or self._scanmap_raster_key != raster_key:
             self._scanmap_raster = scanmap.pixel_raster(
-                nside, self.SCANMAP_BREITE, self.SCANMAP_HOEHE)
-            self._scanmap_nside = nside
+                nside, self._scanmap_render_breite, self._scanmap_render_hoehe)
+            self._scanmap_raster_key = raster_key
             self._scanmap_basis = None
             self._scanmap_letzter_refresh = 0.0
 
         # Kachel-Status alle 2 s aus der DB nachladen
         jetzt = time.monotonic()
-        if jetzt - self._scanmap_letzter_refresh > 2.0:
+        if jetzt - self._scanmap_letzter_refresh > SCANMAP_STATUS_INTERVALL_S:
             self._scanmap_status_laden(nside)
             self._scanmap_letzter_refresh = jetzt
 
@@ -391,16 +572,19 @@ class SpicaApp(ctk.CTk):
 
         if scan_aktiv:
             # Radar-Sweep laeuft nur, waehrend ein Scan aktiv ist
-            self._scanmap_phase = (self._scanmap_phase + 6.0) % self.SCANMAP_BREITE
+            self._scanmap_phase = ((self._scanmap_phase + 6.0)
+                                   % self._scanmap_render_breite)
             bild = scanmap.radar_sweep(bild, self._scanmap_phase)
 
         photo = ImageTk.PhotoImage(Image.fromarray(bild))
         self.scanmap_label.configure(image=photo)
         self._scanmap_ref = photo
-        self.scanmap_status.configure(
-            text=(("Scan laeuft - Sweep aktiv" if scan_aktiv
-                   else "Kein Scan aktiv")
-                  + f"  |  nside={nside}  |  RA 0-360°, DEC +90..-90°"))
+        status_text = (("Scan laeuft - Sweep aktiv" if scan_aktiv
+                        else "Kein Scan aktiv")
+                       + f"  |  nside={nside}  |  RA 0-360°, DEC +90..-90°")
+        if status_text != self._scanmap_letzter_status_text:
+            self.scanmap_status.configure(text=status_text)
+            self._scanmap_letzter_status_text = status_text
 
     def _scanmap_status_laden(self, nside: int):
         """Liest Kachel-Status und Kandidaten-Kacheln aus der DB (GUI-Thread)."""
@@ -442,26 +626,18 @@ class SpicaApp(ctk.CTk):
     def _update_pruefen(self):
         """Prueft manuell nach neuen SPICA-Versionen auf GitHub."""
         self.dashboard_status.configure(text="Pruefe nach Updates...")
-
-        def run():
-            ergebnis = geprueft_aktuellste_version()
-            self.log_queue.put(("update_fertig", ergebnis))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._starte_hintergrundjob(geprueft_aktuellste_version, "update_fertig")
 
     def _backup_erstellen(self):
         """Erstellt manuell ein Datenbank-Backup."""
         self.dashboard_status.configure(text="Erstelle Backup...")
-
-        def run():
-            pfad = backup_erstellen(
+        self._starte_hintergrundjob(
+            lambda: backup_erstellen(
                 self.config.datenbank_pfad,
                 self.config.backup_ordner,
                 self.config.backup_max_anzahl,
-            )
-            self.log_queue.put(("backup_fertig", pfad))
-
-        threading.Thread(target=run, daemon=True).start()
+            ),
+            "backup_fertig")
 
     def _db_wiederherstellen(self):
         """Liest eine externe DB-Datei (z. B. Backup) in das Programm ein.
@@ -483,7 +659,7 @@ class SpicaApp(ctk.CTk):
             conn.close()
         except sqlite3.Error as e:
             self.dashboard_status.configure(
-                text=f"Ungueltige Datenbank-Datei: {e}", text_color="#a53f3f")
+                text=f"Ungueltige Datenbank-Datei: {e}", text_color=FARBE_FEHLER)
             return
 
         if not messagebox.askyesno(
@@ -506,7 +682,7 @@ class SpicaApp(ctk.CTk):
         if ok:
             self.dashboard_status.configure(
                 text=f"Datenbank geladen: {n_kand} Kandidaten, {n_kach} Kacheln",
-                text_color="gray")
+                text_color=FARBE_GRAU)
             self._log_append(
                 f"Datenbank wiederhergestellt: {pfad} "
                 f"({n_kand} Kandidaten, {n_kach} Kacheln)")
@@ -516,7 +692,7 @@ class SpicaApp(ctk.CTk):
         else:
             self.dashboard_status.configure(
                 text="Wiederherstellung fehlgeschlagen (Details im Log).",
-                text_color="#a53f3f")
+                text_color=FARBE_FEHLER)
 
     def _auto_backup_und_update_check(self):
         """Wird beim Start aufgerufen: Auto-Backup + Update-Check."""
@@ -530,10 +706,7 @@ class SpicaApp(ctk.CTk):
                 self._log_append(f"Auto-Backup: {pfad.name}")
 
         if self.config.update_check_aktiv:
-            def run():
-                ergebnis = geprueft_aktuellste_version()
-                self.log_queue.put(("update_fertig", ergebnis))
-            threading.Thread(target=run, daemon=True).start()
+            self._starte_hintergrundjob(geprueft_aktuellste_version, "update_fertig")
 
     # ---------------------------------------------------------- Auto-Update
 
@@ -568,7 +741,7 @@ class SpicaApp(ctk.CTk):
         self._update_fortschritt = ctk.CTkProgressBar(dlg, width=440)
         self._update_fortschritt.set(0)
         self._update_fortschritt.pack(padx=20, pady=5)
-        self._update_status = ctk.CTkLabel(dlg, text="", text_color="gray")
+        self._update_status = ctk.CTkLabel(dlg, text="", text_color=FARBE_GRAU)
         self._update_status.pack(padx=20, pady=5)
 
         button_frame = ctk.CTkFrame(dlg, fg_color="transparent")
@@ -578,7 +751,7 @@ class SpicaApp(ctk.CTk):
             command=lambda: self._update_download_starten(ergebnis))
         self._update_ja_button.pack(side="left", padx=10)
         self._update_nein_button = ctk.CTkButton(
-            button_frame, text="Später", fg_color="gray",
+            button_frame, text="Später", fg_color=FARBE_GRAU,
             command=dlg.destroy)
         self._update_nein_button.pack(side="left", padx=10)
 
@@ -590,18 +763,17 @@ class SpicaApp(ctk.CTk):
         self._update_ja_button.configure(state="disabled")
         self._update_nein_button.configure(state="disabled")
         self._update_status.configure(text="Laedt herunter...",
-                                      text_color="gray")
+                                      text_color=FARBE_GRAU)
 
-        def run():
+        def job():
             ziel_ordner = Path(tempfile.gettempdir()) / "SPICA-Update"
 
             def fortschritt(geladen, gesamt):
                 self.log_queue.put(("update_fortschritt", (geladen, gesamt)))
 
-            res = update_herunterladen(ergebnis, ziel_ordner, fortschritt)
-            self.log_queue.put(("update_download_fertig", res))
+            return update_herunterladen(ergebnis, ziel_ordner, fortschritt)
 
-        threading.Thread(target=run, daemon=True).start()
+        self._starte_hintergrundjob(job, "update_download_fertig")
 
     def _update_download_auswerten(self, res: dict):
         """Wird im GUI-Thread nach dem Download aufgerufen."""
@@ -610,7 +782,7 @@ class SpicaApp(ctk.CTk):
             self._log_append(f"Update-Download fehlgeschlagen: {fehler}")
             if self._update_dlg is not None and self._update_dlg.winfo_exists():
                 self._update_status.configure(text=f"Fehler: {fehler}",
-                                              text_color="#a53f3f")
+                                              text_color=FARBE_FEHLER)
                 self._update_ja_button.configure(state="normal")
                 self._update_nein_button.configure(state="normal")
             return
@@ -645,13 +817,13 @@ class SpicaApp(ctk.CTk):
             self._log_append(f"Update-Helper konnte nicht starten: {e}")
             if self._update_dlg is not None and self._update_dlg.winfo_exists():
                 self._update_status.configure(
-                    text=f"Fehler: {e}", text_color="#a53f3f")
+                    text=f"Fehler: {e}", text_color=FARBE_FEHLER)
                 self._update_ja_button.configure(state="normal")
                 self._update_nein_button.configure(state="normal")
             return
 
         self._log_append("Setup wird gestartet - SPICA wird beendet.")
-        self.after(300, self._beenden)
+        self.after(BEENDEN_NACH_UPDATE_MS, self._beenden)
 
     def _config_editor_oeffnen(self):
         """Oeffnet einen Dialog zum Bearbeiten der wichtigsten Config-Werte."""
@@ -726,39 +898,34 @@ class SpicaApp(ctk.CTk):
                      font=ctk.CTkFont(size=24, weight="bold")).grid(
             row=0, column=0, sticky="w", padx=8, pady=(4, 12))
 
-        eingaben = ctk.CTkFrame(self.frame_scan, fg_color="transparent")
-        eingaben.grid(row=1, column=0, sticky="w", padx=8, pady=4)
+        eingaben = FlowFrame(self.frame_scan, fg_color="transparent")
+        eingaben.grid(row=1, column=0, sticky="ew", padx=8, pady=4)
 
-        ctk.CTkLabel(eingaben, text="Start-Kachel:").grid(row=0, column=0)
-        self.entry_start = ctk.CTkEntry(eingaben, width=90)
-        self.entry_start.insert(0, "0")
-        self.entry_start.grid(row=0, column=1, padx=(6, 16))
+        def paar(label_text, breite, wert):
+            """Label+Entry als Gruppe, damit sie beim Umbruch zusammen bleiben."""
+            grp = ctk.CTkFrame(eingaben, fg_color="transparent")
+            ctk.CTkLabel(grp, text=label_text).grid(row=0, column=0, padx=(0, 6))
+            entry = ctk.CTkEntry(grp, width=breite)
+            entry.insert(0, wert)
+            entry.grid(row=0, column=1)
+            eingaben.add(grp, padx=(0, 16))
+            return entry
 
-        ctk.CTkLabel(eingaben, text="Anzahl (0 = alle offenen):").grid(row=0, column=2)
-        self.entry_anzahl = ctk.CTkEntry(eingaben, width=90)
-        self.entry_anzahl.insert(0, "10")
-        self.entry_anzahl.grid(row=0, column=3, padx=(6, 16))
-
-        ctk.CTkLabel(eingaben, text="nside:").grid(row=0, column=4)
-        self.entry_nside = ctk.CTkEntry(eingaben, width=70)
-        self.entry_nside.insert(0, str(self.config.nside))
-        self.entry_nside.grid(row=0, column=5, padx=(6, 16))
-
-        ctk.CTkLabel(eingaben, text="Worker:").grid(row=0, column=6)
-        self.entry_worker = ctk.CTkEntry(eingaben, width=60)
-        self.entry_worker.insert(0, str(self.config.worker_anzahl))
-        self.entry_worker.grid(row=0, column=7, padx=(6, 16))
+        self.entry_start = paar("Start-Kachel:", 90, "0")
+        self.entry_anzahl = paar("Anzahl (0 = alle offenen):", 90, "10")
+        self.entry_nside = paar("nside:", 70, str(self.config.nside))
+        self.entry_worker = paar("Worker:", 60, str(self.config.worker_anzahl))
 
         self.button_scan_start = ctk.CTkButton(
             eingaben, text="Scan starten", command=self._scan_start)
-        self.button_scan_start.grid(row=0, column=8, padx=8)
+        eingaben.add(self.button_scan_start, padx=(0, 8))
         self.button_scan_stop = ctk.CTkButton(
             eingaben, text="Stop", command=self._scan_stop,
-            fg_color="#a53f3f", hover_color="#8a3232", state="disabled")
-        self.button_scan_stop.grid(row=0, column=9, padx=8)
+            fg_color=FARBE_FEHLER, hover_color=FARBE_FEHLER_HOVER, state="disabled")
+        eingaben.add(self.button_scan_stop)
 
         self.scan_status = ctk.CTkLabel(self.frame_scan, text="Bereit.",
-                                        text_color="gray")
+                                        text_color=FARBE_GRAU)
         self.scan_status.grid(row=2, column=0, sticky="w", padx=8, pady=6)
 
         self.log_box = ctk.CTkTextbox(self.frame_scan, wrap="word",
@@ -808,70 +975,89 @@ class SpicaApp(ctk.CTk):
     def _baue_kandidaten(self):
         self.frame_kandidaten = ctk.CTkFrame(self)
         self.frame_kandidaten.grid_columnconfigure(0, weight=3)
-        self.frame_kandidaten.grid_columnconfigure(1, weight=2)
+        self.frame_kandidaten.grid_columnconfigure(1, weight=2, minsize=380)
         self.frame_kandidaten.grid_rowconfigure(3, weight=1)
 
         ctk.CTkLabel(self.frame_kandidaten, text="Kandidaten",
                      font=ctk.CTkFont(size=24, weight="bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 12))
 
-        filter_frame = ctk.CTkFrame(self.frame_kandidaten, fg_color="transparent")
-        filter_frame.grid(row=1, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+        filter_frame = FlowFrame(self.frame_kandidaten, fg_color="transparent")
+        filter_frame.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=4)
 
         self.check_ausgedehnt = ctk.CTkCheckBox(
             filter_frame, text="nur ausgedehnte")
-        self.check_ausgedehnt.grid(row=0, column=0, padx=(0, 10))
+        filter_frame.add(self.check_ausgedehnt, padx=(0, 10))
 
         self.check_variabel = ctk.CTkCheckBox(
             filter_frame, text="nur variable")
-        self.check_variabel.grid(row=0, column=1, padx=(0, 10))
+        filter_frame.add(self.check_variabel, padx=(0, 10))
 
-        ctk.CTkLabel(filter_frame, text="Status:").grid(row=0, column=2)
+        filter_frame.add(ctk.CTkLabel(filter_frame, text="Status:"), padx=(0, 2))
         self.option_status = ctk.CTkOptionMenu(
             filter_frame, values=["alle", "offen", "interessant"],
             command=lambda _wahl: self._kandidaten_laden(), width=110)
         self.option_status.set("alle")
-        self.option_status.grid(row=0, column=3, padx=(6, 10))
+        filter_frame.add(self.option_status, padx=(0, 10))
 
-        ctk.CTkLabel(filter_frame, text="max. Mag:").grid(row=0, column=4)
+        filter_frame.add(ctk.CTkLabel(filter_frame, text="max. Mag:"), padx=(0, 2))
         self.entry_max_mag = ctk.CTkEntry(filter_frame, width=70)
         self.entry_max_mag.insert(0, "22.5")
-        self.entry_max_mag.grid(row=0, column=5, padx=(6, 10))
+        filter_frame.add(self.entry_max_mag, padx=(0, 10))
 
-        ctk.CTkLabel(filter_frame, text="Limit:").grid(row=0, column=6)
+        filter_frame.add(ctk.CTkLabel(filter_frame, text="Limit:"), padx=(0, 2))
         self.entry_limit = ctk.CTkEntry(filter_frame, width=70)
         self.entry_limit.insert(0, "200")
-        self.entry_limit.grid(row=0, column=7, padx=(6, 10))
+        filter_frame.add(self.entry_limit, padx=(0, 10))
 
-        ctk.CTkButton(filter_frame, text="Liste aktualisieren",
-                      command=self._kandidaten_laden).grid(row=0, column=8)
+        filter_frame.add(ctk.CTkButton(filter_frame, text="Liste aktualisieren",
+                                       command=self._kandidaten_laden),
+                         padx=(0, 10))
+
+        # Suche als Gruppe (Label + Entry bleiben beim Umbruch zusammen)
+        suche_gruppe = ctk.CTkFrame(filter_frame, fg_color="transparent")
+        ctk.CTkLabel(suche_gruppe, text="Suche:").grid(row=0, column=0, padx=(0, 4))
+        self.entry_suche = ctk.CTkEntry(
+            suche_gruppe, width=240,
+            placeholder_text="objID oder RA/Dec (filtert die geladene Liste)")
+        self.entry_suche.grid(row=0, column=1)
+        self.entry_suche.bind("<Return>", lambda _e: self._kandidaten_laden())
+        filter_frame.add(suche_gruppe, padx=(0, 10))
+
+        self.filter_status = ctk.CTkLabel(filter_frame, text="",
+                                          text_color=FARBE_FEHLER)
+        filter_frame.add(self.filter_status)
 
         # Batch-Aktionen (Mehrfachauswahl in der Liste)
-        batch_frame = ctk.CTkFrame(self.frame_kandidaten, fg_color="transparent")
-        batch_frame.grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
-        ctk.CTkLabel(batch_frame, text="Auswahl:", text_color="gray").grid(
-            row=0, column=0, padx=(0, 6))
+        batch_frame = FlowFrame(self.frame_kandidaten, fg_color="transparent")
+        batch_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 4))
+        batch_frame.add(ctk.CTkLabel(batch_frame, text="Auswahl:",
+                                     text_color=FARBE_GRAU), padx=(0, 6))
         self.btn_batch_interessant = ctk.CTkButton(
             batch_frame, text="Als interessant", width=110, height=24,
             command=lambda: self._batch_review("interessant"))
-        self.btn_batch_interessant.grid(row=0, column=1, padx=4)
+        batch_frame.add(self.btn_batch_interessant, padx=4)
         self.btn_batch_verwerfen = ctk.CTkButton(
             batch_frame, text="Verwerfen", width=90, height=24,
-            fg_color="#a53f3f", hover_color="#8a3232",
+            fg_color=FARBE_FEHLER, hover_color=FARBE_FEHLER_HOVER,
             command=lambda: self._batch_review("verworfen"))
-        self.btn_batch_verwerfen.grid(row=0, column=2, padx=4)
+        batch_frame.add(self.btn_batch_verwerfen, padx=4)
         self.btn_batch_offen = ctk.CTkButton(
             batch_frame, text="Wieder offen", width=100, height=24,
             command=lambda: self._batch_review("offen"))
-        self.btn_batch_offen.grid(row=0, column=3, padx=4)
+        batch_frame.add(self.btn_batch_offen, padx=4)
         self.btn_export = ctk.CTkButton(
             batch_frame, text="Export…", width=90, height=24,
             command=self._export_dialog)
-        self.btn_export.grid(row=0, column=4, padx=(12, 4))
+        batch_frame.add(self.btn_export, padx=(12, 4))
         self.btn_farb_diagramm = ctk.CTkButton(
             batch_frame, text="Farb-Diagramm", width=110, height=24,
             command=self._farb_diagramm_zeigen)
-        self.btn_farb_diagramm.grid(row=0, column=5, padx=4)
+        batch_frame.add(self.btn_farb_diagramm, padx=4)
+        self.btn_shortcuts = ctk.CTkButton(
+            batch_frame, text="Shortcuts", width=90, height=24,
+            command=self._shortcut_dialog_oeffnen)
+        batch_frame.add(self.btn_shortcuts, padx=(12, 4))
 
         # Liste (Treeview)
         listen_frame = ctk.CTkFrame(self.frame_kandidaten)
@@ -899,23 +1085,38 @@ class SpicaApp(ctk.CTk):
         spalten = ("obj_id", "ra", "dec", "mag", "typ", "grund", "status", "geprueft")
         self.baum = ttk.Treeview(listen_frame, columns=spalten,
                                  show="headings", selectmode="extended")
+        self._spalten_titel = {}
+        self._spalten_original_breiten = {}
+        self._sort_spalte: str | None = None
+        self._sort_aufsteigend = True
+        self._baum_letzte_breite = None
         for name, titel, breite in [
                 ("obj_id", "objID", 170), ("ra", "RA", 85), ("dec", "Dec", 85),
                 ("mag", "Mag", 55), ("typ", "Typ", 85), ("grund", "Grund", 150),
                 ("status", "Status", 80), ("geprueft", "Gepr. (S/G/N)", 90)]:
-            self.baum.heading(name, text=titel)
+            self._spalten_titel[name] = titel
+            self._spalten_original_breiten[name] = breite
+            self.baum.heading(name, text=titel,
+                              command=lambda n=name: self._sortiere_nach(n))
             self.baum.column(name, width=breite, anchor="w")
+        self.baum.bind("<Configure>", self._baum_spalten_anpassen)
         scrollbar = ttk.Scrollbar(listen_frame, orient="vertical",
                                   command=self.baum.yview)
-        self.baum.configure(yscrollcommand=scrollbar.set)
+        h_scrollbar = ttk.Scrollbar(listen_frame, orient="horizontal",
+                                    command=self.baum.xview)
+        self.baum.configure(yscrollcommand=scrollbar.set,
+                            xscrollcommand=h_scrollbar.set)
         self.baum.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
+        h_scrollbar.grid(row=1, column=0, sticky="ew")
         self.baum.bind("<<TreeviewSelect>>", self._bei_auswahl)
 
         # Detailbereich
         self.detail_frame = ctk.CTkFrame(self.frame_kandidaten)
         self.detail_frame.grid(row=3, column=1, sticky="nsew", padx=(4, 8), pady=8)
         self.detail_frame.grid_columnconfigure(0, weight=1)
+        self._detail_letzte_wrapbreite = None
+        self.detail_frame.bind("<Configure>", self._detail_wrapper_anpassen)
 
         ctk.CTkLabel(self.detail_frame, text="Details",
                      font=ctk.CTkFont(size=16, weight="bold")).grid(
@@ -936,22 +1137,22 @@ class SpicaApp(ctk.CTk):
         self.cutout_button.grid(row=3, column=0, padx=14, pady=(0, 6))
 
         # Variabilitaet + Lichtkurve
-        var_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
-        var_frame.grid(row=4, column=0, padx=14, pady=(0, 6))
+        var_frame = FlowFrame(self.detail_frame, fg_color="transparent")
+        var_frame.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 6))
         self.var_button = ctk.CTkButton(
             var_frame, text="Variabilitaet pruefen", width=160,
             command=self._variabilitaet_pruefen, state="disabled")
-        self.var_button.grid(row=0, column=0, padx=(0, 6))
+        var_frame.add(self.var_button, padx=(0, 6))
         self.lightcurve_button = ctk.CTkButton(
             var_frame, text="Lichtkurve plotten", width=140,
             command=self._lichtkurve_plotten, state="disabled")
-        self.lightcurve_button.grid(row=0, column=1, padx=(0, 6))
+        var_frame.add(self.lightcurve_button, padx=(0, 6))
         self.spektrum_button = ctk.CTkButton(
             var_frame, text="SDSS Spektrum", width=120,
             command=self._sdss_spektrum_zeigen, state="disabled")
-        self.spektrum_button.grid(row=0, column=2)
+        var_frame.add(self.spektrum_button)
         self.var_ergebnis = ctk.CTkLabel(self.detail_frame, text="",
-                                         text_color="gray", wraplength=340,
+                                         text_color=FARBE_GRAU, wraplength=340,
                                          justify="left")
         self.var_ergebnis.grid(row=5, column=0, padx=14, pady=(0, 6))
 
@@ -966,49 +1167,49 @@ class SpicaApp(ctk.CTk):
         self.online_text.configure(state="disabled")
 
         # TNS + Browser-Links
-        link_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
+        link_frame = FlowFrame(self.detail_frame, fg_color="transparent")
         link_frame.grid(row=8, column=0, sticky="ew", padx=14, pady=(0, 4))
         self.tns_button = ctk.CTkButton(
             link_frame, text="TNS pruefen", width=100, height=24,
             command=self._tns_pruefen, state="disabled")
-        self.tns_button.grid(row=0, column=0, padx=(0, 4))
+        link_frame.add(self.tns_button, padx=(0, 4))
         self.link_simbad = ctk.CTkButton(
             link_frame, text="SIMBAD", width=70, height=24,
             command=lambda: self._browser_oeffnen("SIMBAD"), state="disabled")
-        self.link_simbad.grid(row=0, column=1, padx=2)
+        link_frame.add(self.link_simbad, padx=2)
         self.link_ned = ctk.CTkButton(
             link_frame, text="NED", width=50, height=24,
             command=lambda: self._browser_oeffnen("NED"), state="disabled")
-        self.link_ned.grid(row=0, column=2, padx=2)
+        link_frame.add(self.link_ned, padx=2)
         self.link_legacy = ctk.CTkButton(
             link_frame, text="Legacy", width=65, height=24,
             command=lambda: self._browser_oeffnen("Legacy Surveys"), state="disabled")
-        self.link_legacy.grid(row=0, column=3, padx=2)
+        link_frame.add(self.link_legacy, padx=2)
         self.link_aladin = ctk.CTkButton(
             link_frame, text="Aladin", width=60, height=24,
             command=self._aladin_oeffnen, state="disabled")
-        self.link_aladin.grid(row=0, column=4, padx=2)
+        link_frame.add(self.link_aladin, padx=2)
         self.tns_ergebnis = ctk.CTkLabel(self.detail_frame, text="",
-                                         text_color="gray", wraplength=340,
+                                         text_color=FARBE_GRAU, wraplength=340,
                                          justify="left")
         self.tns_ergebnis.grid(row=9, column=0, padx=14, pady=(0, 4))
 
         # Review-Workflow
-        review_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
+        review_frame = FlowFrame(self.detail_frame, fg_color="transparent")
         review_frame.grid(row=10, column=0, sticky="ew", padx=14, pady=(4, 4))
         self.btn_interessant = ctk.CTkButton(
             review_frame, text="Als interessant", width=110,
             command=lambda: self._review_setzen("interessant"), state="disabled")
-        self.btn_interessant.grid(row=0, column=0, padx=(0, 6))
+        review_frame.add(self.btn_interessant, padx=(0, 6))
         self.btn_verwerfen = ctk.CTkButton(
             review_frame, text="Manuell verwerfen", width=130,
-            fg_color="#a53f3f", hover_color="#8a3232",
+            fg_color=FARBE_FEHLER, hover_color=FARBE_FEHLER_HOVER,
             command=lambda: self._review_setzen("verworfen"), state="disabled")
-        self.btn_verwerfen.grid(row=0, column=1, padx=6)
+        review_frame.add(self.btn_verwerfen, padx=6)
         self.btn_offen = ctk.CTkButton(
             review_frame, text="Wieder offen", width=110,
             command=lambda: self._review_setzen("offen"), state="disabled")
-        self.btn_offen.grid(row=0, column=2, padx=6)
+        review_frame.add(self.btn_offen, padx=6)
 
         notiz_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         notiz_frame.grid(row=11, column=0, sticky="ew", padx=14, pady=(0, 12))
@@ -1019,12 +1220,54 @@ class SpicaApp(ctk.CTk):
                                        command=self._notiz_speichern, state="disabled")
         self.btn_notiz.grid(row=0, column=1)
 
+    def _baum_spalten_anpassen(self, event):
+        """Verteilt die verfuegbare Listenbreite proportional auf die Spalten
+        (ttk-Spalten strecken von allein nicht mit)."""
+        if event.width <= 1 or event.width == self._baum_letzte_breite:
+            return
+        self._baum_letzte_breite = event.width
+        original = self._spalten_original_breiten
+        summe = sum(original.values())
+        if summe <= 0:
+            return
+        # kleiner Rand, damit die letzte Spalte nicht anschneidet; Rest notfalls
+        # ueber die horizontale Scrollbar erreichbar
+        verfuegbar = max(160, event.width - 4)
+        for name, breite in original.items():
+            neu = max(40, round(breite * verfuegbar / summe))
+            self.baum.column(name, width=neu)
+
+    def _sortiere_nach(self, spalte: str):
+        """Sortiert die Liste nach Spalte (Klick auf den Spaltenkopf)."""
+        if self._sort_spalte == spalte:
+            self._sort_aufsteigend = not self._sort_aufsteigend
+        else:
+            self._sort_spalte = spalte
+            self._sort_aufsteigend = True
+        for name, titel in self._spalten_titel.items():
+            pfeil = ""
+            if name == self._sort_spalte:
+                pfeil = " \u25b2" if self._sort_aufsteigend else " \u25bc"
+            self.baum.heading(name, text=titel + pfeil)
+        self._kandidaten_laden()
+
     def _kandidaten_laden(self):
+        auswahl_vorher = self.baum.selection()
+        max_mag_str = self.entry_max_mag.get().strip()
+        limit_str = self.entry_limit.get().strip()
+        fehler = []
         try:
-            max_mag = float(self.entry_max_mag.get()) if self.entry_max_mag.get().strip() else None
-            limit = int(self.entry_limit.get() or 200)
+            max_mag = float(max_mag_str) if max_mag_str else None
         except ValueError:
-            max_mag, limit = None, 200
+            max_mag = None
+            fehler.append("max. Mag ungueltig")
+        try:
+            limit = int(limit_str) if limit_str else 200
+        except ValueError:
+            limit = 200
+            fehler.append("Limit ungueltig")
+        self.filter_status.configure(text="  |  ".join(fehler))
+
         nur_ausgedehnt = bool(self.check_ausgedehnt.get())
         nur_variable = bool(self.check_variabel.get())
         status_wahl = self.option_status.get()
@@ -1037,6 +1280,19 @@ class SpicaApp(ctk.CTk):
         except sqlite3.OperationalError as e:
             self._log_append(f"DB-Fehler: {e}")
             return
+
+        # Freitext-Suche filtert die geladene Liste (das Limit gilt davor)
+        such_text = self.entry_suche.get().strip().lower()
+        if such_text:
+            rows = [r for r in rows
+                    if such_text in str(r["obj_id"]).lower()
+                    or such_text in f"{r['ra']:.4f}"
+                    or such_text in f"{r['dec']:.4f}"]
+
+        # Spaltensortierung (Klick auf den Spaltenkopf)
+        if self._sort_spalte in _SORT_SCHLUESSEL:
+            rows = sorted(rows, key=_SORT_SCHLUESSEL[self._sort_spalte],
+                          reverse=not self._sort_aufsteigend)
 
         self.baum.delete(*self.baum.get_children())
         self._kandidaten_map = {}
@@ -1057,6 +1313,11 @@ class SpicaApp(ctk.CTk):
                 geprueft))
             self._kandidaten_map[str(row["id"])] = row
 
+        # Auswahl wiederherstellen, soweit die IDs noch in der Liste sind
+        for iid in auswahl_vorher:
+            if iid in self._kandidaten_map:
+                self.baum.selection_add(iid)
+
     def _bei_auswahl(self, _event=None):
         auswahl = self.baum.selection()
         if not auswahl:
@@ -1066,6 +1327,20 @@ class SpicaApp(ctk.CTk):
             return
         self.ausgewaehlter_kandidat = row
         self._detail_anzeigen(row)
+
+    def _detail_wrapper_anpassen(self, event):
+        """Koppelt den Textumbruch der Detail-Labels an die aktuelle Breite
+        des Detailbereichs (feste wraplength waere bei Resize falsch)."""
+        var = getattr(self, "var_ergebnis", None)
+        tns = getattr(self, "tns_ergebnis", None)
+        if var is None or tns is None:
+            return  # Configure vor Fertigstellung des Tabs
+        breite = max(200, event.width - 28)  # padx 14 beidseitig
+        if breite == self._detail_letzte_wrapbreite:
+            return
+        self._detail_letzte_wrapbreite = breite
+        var.configure(wraplength=breite)
+        tns.configure(wraplength=breite)
 
     def _detail_anzeigen(self, row):
         flags = (f"SIMBAD: {'ok' if row['simbad_geprueft'] else 'OFFEN'}  "
@@ -1129,22 +1404,17 @@ class SpicaApp(ctk.CTk):
         self.tns_ergebnis.configure(text="")
 
         # Gecachte Online-Info anzeigen
-        self.online_text.configure(state="normal")
-        self.online_text.delete("1.0", "end")
-        if row["online_info"]:
-            self.online_text.insert("1.0", row["online_info"])
-        else:
-            self.online_text.insert("1.0", "(noch keine Online-Info abgerufen)")
-        self.online_text.configure(state="disabled")
+        self._online_text_zeigen(
+            row["online_info"] or "(noch keine Online-Info abgerufen)")
 
         # TNS-Ergebnis anzeigen
         if row["tns_geprueft"]:
             if row["tns_name"]:
                 self.tns_ergebnis.configure(
                     text=f"TNS: {row['tns_name']} bekannt",
-                    text_color="#e0a030")
+                    text_color=FARBE_WARNUNG)
             else:
-                self.tns_ergebnis.configure(text="TNS: kein Treffer", text_color="gray")
+                self.tns_ergebnis.configure(text="TNS: kein Treffer", text_color=FARBE_GRAU)
 
     def _review_setzen(self, status: str):
         row = self.ausgewaehlter_kandidat
@@ -1156,10 +1426,7 @@ class SpicaApp(ctk.CTk):
         if frisch is not None:
             self.ausgewaehlter_kandidat = frisch
             self._detail_anzeigen(frisch)
-        self._kandidaten_laden()
-        # Auswahl wiederherstellen
-        if str(row["id"]) in self._kandidaten_map:
-            self.baum.selection_set(str(row["id"]))
+        self._kandidaten_laden()  # stellt die Auswahl selbst wieder her
 
     def _notiz_speichern(self):
         row = self.ausgewaehlter_kandidat
@@ -1178,25 +1445,30 @@ class SpicaApp(ctk.CTk):
         self.var_button.configure(state="disabled", text="Pruefe...")
         self.var_ergebnis.configure(text="Lade PS1-Einzelepochen...")
 
-        def run():
+        def job():
             crawler = Crawler(self.config)
             try:
-                ergebnis = crawler.pruefe_variabilitaet(row["id"])
-                self.log_queue.put(("var_fertig", (row["id"], ergebnis)))
-            except Exception as e:
-                self.log_queue.put(("var_fertig", (row["id"], {"fehler": str(e)})))
+                return crawler.pruefe_variabilitaet(row["id"])
             finally:
                 crawler.db.close()
 
-        threading.Thread(target=run, daemon=True).start()
+        self._starte_hintergrundjob(job, "var_fertig", context=row["id"])
 
     def _lichtkurve_plotten(self):
         row = self.ausgewaehlter_kandidat
         if row is None:
             return
+        # Zieldatei im GUI-Thread waehlen (Tk-Dialoge duerfen nicht aus
+        # Worker-Threads aufgerufen werden).
+        pfad = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            filetypes=[("PNG", "*.png")],
+            initialfile=f"spica_lichtkurve_{row['obj_id']}.png")
+        if not pfad:
+            return
         self.lightcurve_button.configure(state="disabled", text="Lade...")
 
-        def run():
+        def job():
             try:
                 import matplotlib
                 matplotlib.use("Agg")
@@ -1206,73 +1478,72 @@ class SpicaApp(ctk.CTk):
                 from astropy.coordinates import SkyCoord
                 from .catalogs.panstarrs import PanstarrsKatalog, FILTER_ID_BAND, flux_zu_mag
                 from .catalogs.common import spalte_als_floats
-
-                crawler = Crawler(self.config)
-                try:
-                    coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg, frame="icrs")
-                    det = crawler.panstarrs.detektionen_fuer_obj(row["obj_id"], coord)
-                    if det is None or len(det) == 0:
-                        self.log_queue.put(("log", "Keine Detektionen fuer Lichtkurve gefunden."))
-                        self.log_queue.put(("lightcurve_fertig", (row["id"], False)))
-                        return
-
-                    filter_id = spalte_als_floats(det["filterID"]).astype(int)
-                    obs_time = spalte_als_floats(det["obsTime"])
-                    flux = spalte_als_floats(det["psfFlux"])
-                    mag = flux_zu_mag(flux)
-
-                    fig, ax = plt.subplots(figsize=(8, 5), dpi=100)
-                    fig.patch.set_facecolor("#1a1a1a")
-                    ax.set_facecolor("#242424")
-
-                    farben = {"g": "#4ecdc4", "r": "#ff6b6b", "i": "#ffe66d",
-                              "z": "#a8e6cf", "y": "#dda0dd"}
-                    for fid, band in FILTER_ID_BAND.items():
-                        maske = (filter_id == fid) & np.isfinite(mag) & np.isfinite(obs_time)
-                        if maske.sum() == 0:
-                            continue
-                        t = obs_time[maske]
-                        m = mag[maske]
-                        t_rel = t - t.min()
-                        ax.plot(t_rel, m, "o", color=farben.get(band, "white"),
-                                label=f"{band} (n={maske.sum()})", markersize=4, alpha=0.8)
-
-                    ax.invert_yaxis()
-                    ax.set_xlabel("Zeit seit erster Beobachtung [Tage]", color="white")
-                    ax.set_ylabel("Magnitude (AB)", color="white")
-                    ax.set_title(f"Lichtkurve: {row['obj_id']}", color="white")
-                    ax.tick_params(colors="white")
-                    ax.legend(facecolor="#242424", labelcolor="white")
-                    for spine in ax.spines.values():
-                        spine.set_color("gray")
-
-                    pfad = filedialog.asksaveasfilename(
-                        defaultextension=".png",
-                        filetypes=[("PNG", "*.png")],
-                        initialfile=f"spica_lichtkurve_{row['obj_id']}.png")
-                    if pfad:
-                        fig.savefig(pfad, facecolor=fig.get_facecolor())
-                        self.log_queue.put(("log", f"Lichtkurve gespeichert: {pfad}"))
-                    plt.close(fig)
-                    self.log_queue.put(("lightcurve_fertig", (row["id"], True)))
-                finally:
-                    crawler.db.close()
             except ImportError:
                 self.log_queue.put(("log", "matplotlib nicht verfuegbar."))
-                self.log_queue.put(("lightcurve_fertig", (row["id"], False)))
-            except Exception as e:
-                self.log_queue.put(("log", f"Lichtkurven-Fehler: {e}"))
-                self.log_queue.put(("lightcurve_fertig", (row["id"], False)))
+                return False
 
-        threading.Thread(target=run, daemon=True).start()
+            crawler = Crawler(self.config)
+            try:
+                coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg, frame="icrs")
+                det = crawler.panstarrs.detektionen_fuer_obj(row["obj_id"], coord)
+                if det is None or len(det) == 0:
+                    self.log_queue.put(("log", "Keine Detektionen fuer Lichtkurve gefunden."))
+                    return False
+
+                filter_id = spalte_als_floats(det["filterID"]).astype(int)
+                obs_time = spalte_als_floats(det["obsTime"])
+                flux = spalte_als_floats(det["psfFlux"])
+                mag = flux_zu_mag(flux)
+
+                fig, ax = plt.subplots(figsize=(8, 5), dpi=100)
+                fig.patch.set_facecolor("#1a1a1a")
+                ax.set_facecolor("#242424")
+
+                farben = {"g": "#4ecdc4", "r": "#ff6b6b", "i": "#ffe66d",
+                          "z": "#a8e6cf", "y": "#dda0dd"}
+                for fid, band in FILTER_ID_BAND.items():
+                    maske = (filter_id == fid) & np.isfinite(mag) & np.isfinite(obs_time)
+                    if maske.sum() == 0:
+                        continue
+                    t = obs_time[maske]
+                    m = mag[maske]
+                    t_rel = t - t.min()
+                    ax.plot(t_rel, m, "o", color=farben.get(band, "white"),
+                            label=f"{band} (n={maske.sum()})", markersize=4, alpha=0.8)
+
+                ax.invert_yaxis()
+                ax.set_xlabel("Zeit seit erster Beobachtung [Tage]", color="white")
+                ax.set_ylabel("Magnitude (AB)", color="white")
+                ax.set_title(f"Lichtkurve: {row['obj_id']}", color="white")
+                ax.tick_params(colors="white")
+                ax.legend(facecolor="#242424", labelcolor="white")
+                for spine in ax.spines.values():
+                    spine.set_color("gray")
+
+                fig.savefig(pfad, facecolor=fig.get_facecolor())
+                self.log_queue.put(("log", f"Lichtkurve gespeichert: {pfad}"))
+                plt.close(fig)
+                return True
+            finally:
+                crawler.db.close()
+
+        self._starte_hintergrundjob(job, "lightcurve_fertig", context=row["id"])
 
     def _sdss_spektrum_zeigen(self):
         row = self.ausgewaehlter_kandidat
         if row is None:
             return
+        # Zieldatei im GUI-Thread waehlen (Tk-Dialoge duerfen nicht aus
+        # Worker-Threads aufgerufen werden).
+        pfad = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            filetypes=[("PNG", "*.png")],
+            initialfile=f"spica_spektrum_{row['obj_id']}.png")
+        if not pfad:
+            return
         self.spektrum_button.configure(state="disabled", text="Lade...")
 
-        def run():
+        def job():
             try:
                 import matplotlib
                 matplotlib.use("Agg")
@@ -1281,55 +1552,46 @@ class SpicaApp(ctk.CTk):
                 import astropy.units as u
                 from astropy.coordinates import SkyCoord
                 from .catalogs.sdss import SdssKatalog
-
-                crawler = Crawler(self.config)
-                try:
-                    coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg,
-                                     frame="icrs")
-                    ergebnis = crawler.sdss.spektrum_abfragen(coord)
-                    if ergebnis is None:
-                        self.log_queue.put(("log", "Kein SDSS-Spektrum verfuegbar."))
-                        self.log_queue.put(("spektrum_fertig", (row["id"], False)))
-                        return
-
-                    wellenlaenge, flux, modell = ergebnis
-                    fig, ax = plt.subplots(figsize=(10, 5), dpi=100)
-                    fig.patch.set_facecolor("#1a1a1a")
-                    ax.set_facecolor("#242424")
-
-                    ax.plot(wellenlaenge, flux, color="#4ecdc4", linewidth=0.5,
-                            label="Flux")
-                    if modell is not None:
-                        ax.plot(wellenlaenge, modell, color="#ff6b6b",
-                                linewidth=1.0, label="Modell", alpha=0.8)
-
-                    ax.set_xlabel("Wellenlaenge [Angstrom]", color="white")
-                    ax.set_ylabel("Flux [10$^{-17}$ erg/s/cm$^2$/A]", color="white")
-                    ax.set_title(f"SDSS Spektrum: {row['obj_id']}", color="white")
-                    ax.tick_params(colors="white")
-                    ax.legend(facecolor="#242424", labelcolor="white")
-                    for spine in ax.spines.values():
-                        spine.set_color("gray")
-
-                    pfad = filedialog.asksaveasfilename(
-                        defaultextension=".png",
-                        filetypes=[("PNG", "*.png")],
-                        initialfile=f"spica_spektrum_{row['obj_id']}.png")
-                    if pfad:
-                        fig.savefig(pfad, facecolor=fig.get_facecolor())
-                        self.log_queue.put(("log", f"Spektrum gespeichert: {pfad}"))
-                    plt.close(fig)
-                    self.log_queue.put(("spektrum_fertig", (row["id"], True)))
-                finally:
-                    crawler.db.close()
             except ImportError:
                 self.log_queue.put(("log", "matplotlib nicht verfuegbar."))
-                self.log_queue.put(("spektrum_fertig", (row["id"], False)))
-            except Exception as e:
-                self.log_queue.put(("log", f"Spektrum-Fehler: {e}"))
-                self.log_queue.put(("spektrum_fertig", (row["id"], False)))
+                return False
 
-        threading.Thread(target=run, daemon=True).start()
+            crawler = Crawler(self.config)
+            try:
+                coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg,
+                                 frame="icrs")
+                ergebnis = crawler.sdss.spektrum_abfragen(coord)
+                if ergebnis is None:
+                    self.log_queue.put(("log", "Kein SDSS-Spektrum verfuegbar."))
+                    return False
+
+                wellenlaenge, flux, modell = ergebnis
+                fig, ax = plt.subplots(figsize=(10, 5), dpi=100)
+                fig.patch.set_facecolor("#1a1a1a")
+                ax.set_facecolor("#242424")
+
+                ax.plot(wellenlaenge, flux, color="#4ecdc4", linewidth=0.5,
+                        label="Flux")
+                if modell is not None:
+                    ax.plot(wellenlaenge, modell, color="#ff6b6b",
+                            linewidth=1.0, label="Modell", alpha=0.8)
+
+                ax.set_xlabel("Wellenlaenge [Angstrom]", color="white")
+                ax.set_ylabel("Flux [10$^{-17}$ erg/s/cm$^2$/A]", color="white")
+                ax.set_title(f"SDSS Spektrum: {row['obj_id']}", color="white")
+                ax.tick_params(colors="white")
+                ax.legend(facecolor="#242424", labelcolor="white")
+                for spine in ax.spines.values():
+                    spine.set_color("gray")
+
+                fig.savefig(pfad, facecolor=fig.get_facecolor())
+                self.log_queue.put(("log", f"Spektrum gespeichert: {pfad}"))
+                plt.close(fig)
+                return True
+            finally:
+                crawler.db.close()
+
+        self._starte_hintergrundjob(job, "spektrum_fertig", context=row["id"])
 
     def _cutout_download(self):
         row = self.ausgewaehlter_kandidat
@@ -1337,21 +1599,18 @@ class SpicaApp(ctk.CTk):
             return
         self.cutout_button.configure(state="disabled", text="Laedt...")
 
-        def run():
+        def job():
             crawler = Crawler(self.config)
             try:
                 ziel = crawler.cutouts.ziel_pfad_fuer(row["pixel_id"], row["obj_id"])
                 ok = crawler.cutouts.lade_farb_cutout(row["ra"], row["dec"], ziel)
                 if ok:
                     crawler.db.setze_cutout_pfad(row["id"], str(ziel))
-                self.log_queue.put(("cutout_fertig", (row["id"], ok)))
-            except Exception as e:
-                self.log_queue.put(("cutout_fertig", (row["id"], False)))
-                self.log_queue.put(("log", f"Cutout-Fehler: {e}"))
+                return ok
             finally:
                 crawler.db.close()
 
-        threading.Thread(target=run, daemon=True).start()
+        self._starte_hintergrundjob(job, "cutout_fertig", context=row["id"])
 
     # ------------------------------------------------- Online-Info / TNS / Links
 
@@ -1360,20 +1619,11 @@ class SpicaApp(ctk.CTk):
         if row is None:
             return
         self.online_button.configure(state="disabled", text="Lade...")
-        self.online_text.configure(state="normal")
-        self.online_text.delete("1.0", "end")
-        self.online_text.insert("1.0", "Frage SIMBAD, NED und Gaia ab...")
-        self.online_text.configure(state="disabled")
+        self._online_text_zeigen("Frage SIMBAD, NED und Gaia ab...")
 
-        def run():
-            try:
-                ergebnis = online_info_abfragen(
-                    self.config, row["ra"], row["dec"])
-                self.log_queue.put(("online_fertig", (row["id"], ergebnis)))
-            except Exception as e:
-                self.log_queue.put(("online_fertig", (row["id"], {"fehler": str(e)})))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._starte_hintergrundjob(
+            lambda: online_info_abfragen(self.config, row["ra"], row["dec"]),
+            "online_fertig", context=row["id"])
 
     def _tns_pruefen(self):
         row = self.ausgewaehlter_kandidat
@@ -1382,15 +1632,9 @@ class SpicaApp(ctk.CTk):
         self.tns_button.configure(state="disabled", text="Pruefe...")
         self.tns_ergebnis.configure(text="Frage TNS ab...")
 
-        def run():
-            try:
-                name, gefunden = tns_pruefen(self.config, row["ra"], row["dec"])
-                self.log_queue.put(("tns_fertig", (row["id"], name, gefunden)))
-            except Exception as e:
-                self.log_queue.put(("tns_fertig", (row["id"], "", False)))
-                self.log_queue.put(("log", f"TNS-Fehler: {e}"))
-
-        threading.Thread(target=run, daemon=True).start()
+        self._starte_hintergrundjob(
+            lambda: tns_pruefen(self.config, row["ra"], row["dec"]),
+            "tns_fertig", context=row["id"])
 
     def _browser_oeffnen(self, dienst: str):
         row = self.ausgewaehlter_kandidat
@@ -1428,15 +1672,18 @@ class SpicaApp(ctk.CTk):
         """Dialog: Export der Kandidatenliste als CSV, HTML oder XML."""
         dlg = ctk.CTkToplevel(self)
         dlg.title("Kandidaten exportieren")
-        dlg.geometry("380x240")
+        dlg.geometry("420x320")
         dlg.transient(self)
         dlg.grab_set()
+
+        # Letzte Auswahl aus dem Fensterzustand vorbelegen
+        vorgaben = lade_fensterzustand(self.config).get("export", {})
 
         ctk.CTkLabel(dlg, text="Format:", anchor="w").grid(
             row=0, column=0, sticky="w", padx=20, pady=(18, 6))
         option_format = ctk.CTkOptionMenu(
             dlg, values=["CSV", "HTML", "XML"], width=160)
-        option_format.set("CSV")
+        option_format.set(vorgaben.get("format", "CSV"))
         option_format.grid(row=0, column=1, sticky="w", padx=20, pady=(18, 6))
 
         ctk.CTkLabel(dlg, text="Umfang:", anchor="w").grid(
@@ -1444,53 +1691,106 @@ class SpicaApp(ctk.CTk):
         option_umfang = ctk.CTkOptionMenu(
             dlg, values=["Alle Kandidaten (inkl. verworfene)", "Nur aktive"],
             width=240)
-        option_umfang.set("Alle Kandidaten (inkl. verworfene)")
+        option_umfang.set(vorgaben.get(
+            "umfang", "Alle Kandidaten (inkl. verworfene)"))
         option_umfang.grid(row=1, column=1, sticky="w", padx=20, pady=6)
+
+        check_kachel = ctk.CTkCheckBox(
+            dlg, text="Pro Kachel aufteilen (eine Datei je Kachel,\n"
+                      "plus index.csv als Uebersicht)")
+        if vorgaben.get("pro_kachel"):
+            check_kachel.select()
+        check_kachel.grid(row=2, column=0, columnspan=2, sticky="w",
+                          padx=20, pady=6)
 
         ctk.CTkLabel(
             dlg, text="Alle Formate enthalten dieselbe umfassende\n"
                       "Spaltenmenge (Positionen, Helligkeiten, Flags,\n"
-                      "Review-Status, Eigenbewegung, TNS u. a.).",
-            text_color="gray", justify="left", anchor="w").grid(
-            row=2, column=0, columnspan=2, sticky="w", padx=20, pady=6)
+                      "Review-Status, Eigenbewegung, TNS u. a.).\n"
+                      "Der Export laeuft im Hintergrund.",
+            text_color=FARBE_GRAU, justify="left", anchor="w").grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=20, pady=6)
 
         def ausfuehren():
+            _fensterzustand_aktualisieren(self.config, export={
+                "format": option_format.get(),
+                "umfang": option_umfang.get(),
+                "pro_kachel": bool(check_kachel.get()),
+            })
             self._export_ausfuehren(
-                option_format.get(), option_umfang.get(), dlg)
+                option_format.get(), option_umfang.get(), dlg,
+                pro_kachel=bool(check_kachel.get()))
 
         btn_frame = ctk.CTkFrame(dlg, fg_color="transparent")
-        btn_frame.grid(row=3, column=0, columnspan=2, pady=16)
+        btn_frame.grid(row=4, column=0, columnspan=2, pady=16)
         ctk.CTkButton(btn_frame, text="Exportieren…",
                       command=ausfuehren).grid(row=0, column=0, padx=8)
         ctk.CTkButton(btn_frame, text="Abbrechen",
                       command=dlg.destroy).grid(row=0, column=1, padx=8)
 
-    def _export_ausfuehren(self, format_name: str, umfang: str, dlg):
-        """Fuehrt den Export mit gewaehltem Format und Umfang aus."""
+    def _export_ausfuehren(self, format_name: str, umfang: str, dlg,
+                           pro_kachel: bool = False):
+        """Startet den Export als Hintergrundjob (GUI bleibt bedienbar).
+
+        Die Dateidialoge laufen hier im GUI-Thread; der Job oeffnet seine
+        eigene DB-Verbindung (SQLite-Verbindungen sind thread-gebunden) und
+        meldet sich ueber die Queue-Nachricht "export_fertig" zurueck.
+        """
         fmt = format_name.lower()
         nur_aktive = umfang.startswith("Nur")
-        rows = self.db.alle_kandidaten(nur_aktive=nur_aktive)
-        if not rows:
-            self._log_append("Export: keine Kandidaten vorhanden.")
-            dlg.destroy()
-            return
 
-        ext = {"csv": ".csv", "html": ".html", "xml": ".xml"}[fmt]
-        pfad = filedialog.asksaveasfilename(
-            defaultextension=ext,
-            filetypes=[(format_name, f"*{ext}")],
-            initialfile=f"spica_kandidaten{ext}")
-        if not pfad:
+        if pro_kachel:
+            ziel = filedialog.askdirectory(
+                title="Zielordner fuer Kachel-Dateien waehlen")
+        else:
+            ext = {"csv": ".csv", "html": ".html", "xml": ".xml"}[fmt]
+            ziel = filedialog.asksaveasfilename(
+                defaultextension=ext,
+                filetypes=[(format_name, f"*{ext}")],
+                initialfile=f"spica_kandidaten{ext}")
+        if not ziel:
             return
-
-        funktion = {"csv": export_csv, "html": export_html, "xml": export_xml}[fmt]
-        try:
-            funktion(rows, pfad)
-            self._log_append(
-                f"Export ({format_name}): {len(rows)} Kandidaten -> {pfad}")
-        except OSError as e:
-            self._log_append(f"Export fehlgeschlagen: {e}")
         dlg.destroy()
+
+        self._log_append(f"Export ({format_name}) gestartet ...")
+
+        def job():
+            db = Datenbank(self.config.datenbank_pfad)
+            try:
+                rows = db.alle_kandidaten(nur_aktive=nur_aktive)
+                if not rows:
+                    return {"leer": True}
+                if pro_kachel:
+                    dateien = export_pro_kachel(rows, ziel, fmt)
+                    return {"n": len(rows), "dateien": len(dateien) - 1,
+                            "ziel": str(ziel)}
+                funktion = {"csv": export_csv, "html": export_html,
+                            "xml": export_xml}[fmt]
+                funktion(rows, ziel)
+                return {"n": len(rows), "dateien": 1, "ziel": str(ziel)}
+            finally:
+                db.close()
+
+        self._starte_hintergrundjob(
+            job, "export_fertig",
+            context={"format": format_name, "pro_kachel": pro_kachel})
+
+    def _msg_export_fertig(self, wert):
+        context, status, ergebnis = wert
+        if status == "fehler":
+            self._log_append(f"Export fehlgeschlagen: {ergebnis}")
+            return
+        if ergebnis.get("leer"):
+            self._log_append("Export: keine Kandidaten vorhanden.")
+            return
+        if context.get("pro_kachel"):
+            self._log_append(
+                f"Export ({context['format']}, pro Kachel): {ergebnis['n']} "
+                f"Kandidaten in {ergebnis['dateien']} Dateien -> {ergebnis['ziel']}")
+        else:
+            self._log_append(
+                f"Export ({context['format']}): {ergebnis['n']} Kandidaten "
+                f"-> {ergebnis['ziel']}")
 
     def _farb_diagramm_zeigen(self):
         rows = self.db.alle_kandidaten(nur_aktive=True)
@@ -1523,8 +1823,8 @@ class SpicaApp(ctk.CTk):
 
         for status, color, label in [
             ("offen", "#3b8ed0", "offen"),
-            ("interessant", "#e0a030", "interessant"),
-            ("verworfen", "#a53f3f", "verworfen"),
+            ("interessant", FARBE_WARNUNG, "interessant"),
+            ("verworfen", FARBE_FEHLER, "verworfen"),
         ]:
             xs = [p[0] for p in paare if p[2] == status]
             ys = [p[1] for p in paare if p[2] == status]
@@ -1555,121 +1855,6 @@ class SpicaApp(ctk.CTk):
             self._log_append(f"Farb-Diagramm gespeichert: {pfad}")
         plt.close(fig)
 
-    # ---------------------------------------------------------------- Hilfe
-
-    def _baue_hilfe(self):
-        """Hilfe-Bereich: Kapitelliste links, Handbuch-Text rechts."""
-        self.frame_hilfe = ctk.CTkFrame(self)
-        self.frame_hilfe.grid_columnconfigure(1, weight=1)
-        self.frame_hilfe.grid_rowconfigure(1, weight=1)
-
-        ctk.CTkLabel(self.frame_hilfe, text="Hilfe & Handbuch",
-                     font=ctk.CTkFont(size=24, weight="bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 12))
-
-        # Links: Kapitelliste
-        listen_frame = ctk.CTkScrollableFrame(self.frame_hilfe, width=230)
-        listen_frame.grid(row=1, column=0, sticky="nsew", padx=(8, 4),
-                          pady=(0, 8))
-        self.hilfe_kapitel_buttons = {}
-        for i, kapitel in enumerate(KAPITEL):
-            btn = ctk.CTkButton(
-                listen_frame, text=kapitel["titel"], anchor="w",
-                command=lambda k=kapitel["id"]: self._hilfe_kapitel_zeigen(k))
-            btn.grid(row=i, column=0, sticky="ew", padx=4, pady=2)
-            self.hilfe_kapitel_buttons[kapitel["id"]] = btn
-
-        # Rechts: Handbuch-Text (nur lesend). Bewusst tk.Text statt
-        # CTkTextbox: nur tk.Text erlaubt Font-Tags fuer die Formatierung
-        # (CTkTextbox verbietet sie wegen des Scalings).
-        text_frame = ctk.CTkFrame(self.frame_hilfe)
-        text_frame.grid(row=1, column=1, sticky="nsew", padx=(4, 8), pady=(0, 8))
-        text_frame.grid_rowconfigure(0, weight=1)
-        text_frame.grid_columnconfigure(0, weight=1)
-        self.hilfe_text = tk.Text(
-            text_frame, wrap="word", relief="flat", highlightthickness=0,
-            bg="#2b2b2b", fg="#dce4ee", insertbackground="#dce4ee",
-            selectbackground="#1f6aa5", padx=14, pady=12,
-            font=("Segoe UI", 13))
-        self.hilfe_text.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ctk.CTkScrollbar(text_frame, command=self.hilfe_text.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.hilfe_text.configure(yscrollcommand=scrollbar.set)
-        self.hilfe_text.tag_config(
-            "titel", font=("Segoe UI", 17, "bold"), spacing1=2, spacing3=12)
-        self.hilfe_text.tag_config(
-            "ueberschrift", font=("Segoe UI", 14, "bold"),
-            foreground="#8ab4f8", spacing1=12, spacing3=4)
-        self.hilfe_text.configure(state="disabled")
-
-    def _hilfe_kapitel_zeigen(self, kapitel_id: str):
-        """Zeigt ein Handbuch-Kapitel mit einfacher Formatierung an."""
-        kapitel = kapitel_finden(kapitel_id) or KAPITEL[0]
-        self._hilfe_aktuelles_kapitel = kapitel["id"]
-
-        self.hilfe_text.configure(state="normal")
-        self.hilfe_text.delete("1.0", "end")
-        self.hilfe_text.insert("end", kapitel["titel"] + "\n\n", "titel")
-        for zeile in kapitel["text"].strip().splitlines():
-            if zeile.startswith("## "):
-                self.hilfe_text.insert("end", zeile[3:] + "\n", "ueberschrift")
-            elif zeile.startswith("- "):
-                self.hilfe_text.insert("end", "   \u2022 " + zeile[2:] + "\n")
-            elif not zeile.strip():
-                self.hilfe_text.insert("end", "\n")
-            else:
-                self.hilfe_text.insert("end", zeile + "\n")
-        self.hilfe_text.configure(state="disabled")
-        self.hilfe_text.see("1.0")
-
-        # Aktuelles Kapitel in der Liste hervorheben
-        for kid, btn in self.hilfe_kapitel_buttons.items():
-            btn.configure(fg_color=("#3b8ed0", "#1f6aa5") if kid == kapitel["id"]
-                          else ("#3a3a3a", "#2b2b2b"))
-
-    # ---------------------------------------------------------------- Info
-
-    def _baue_info(self):
-        self.frame_info = ctk.CTkFrame(self)
-        self.frame_info.grid_columnconfigure(0, weight=1)
-
-        icon_pfad = ASSETS / "spica_icon_256.png"
-        if icon_pfad.exists():
-            self._info_icon_ref = ctk.CTkImage(
-                light_image=Image.open(icon_pfad), size=(180, 180))
-            ctk.CTkLabel(self.frame_info, image=self._info_icon_ref, text="").grid(
-                row=0, column=0, pady=(28, 10))
-
-        ctk.CTkLabel(self.frame_info, text="SPICA",
-                     font=ctk.CTkFont(size=34, weight="bold")).grid(row=1, column=0)
-        ctk.CTkLabel(self.frame_info,
-                     text="Survey Pipeline for Identifying Celestial Anomalies",
-                     font=ctk.CTkFont(size=14)).grid(row=2, column=0, pady=(0, 4))
-        ctk.CTkLabel(self.frame_info, text=f"Version {__version__}",
-                     text_color="gray").grid(row=3, column=0, pady=(0, 18))
-
-        beschreibung = (
-            "SPICA durchsucht Pan-STARRS systematisch in HEALPix-Kacheln und gleicht\n"
-            "die Funde mit SIMBAD, Gaia DR3, NED, AllWISE, 2MASS und SDSS ab.\n"
-            "Katalogluecken zaehlen nur bei helleren Objekten als Kandidatengrund;\n"
-            "Farb-Auffaelligkeiten, Gaia-Klassifikationskonflikte und Variabilitaet\n"
-            "werden zusaetzlich markiert. Alles landet in einer lokalen SQLite-DB.\n\n"
-            "Hinweis: Der SIMBAD-Hauptserver (CDS) ist seit Dezember 2026 wegen eines\n"
-            "Sicherheitsvorfalls offline. SPICA arbeitet dann mit den uebrigen Katalogen;\n"
-            "die SIMBAD-Pruefung holt der Dashboard-Button nach (per TAP-Upload, sobald\n"
-            "ein Mirror wieder erreichbar ist).")
-        ctk.CTkLabel(self.frame_info, text=beschreibung, justify="center",
-                     font=ctk.CTkFont(size=13)).grid(row=4, column=0, pady=8)
-
-        ctk.CTkLabel(self.frame_info, text=f"Ersteller: {ERSTELLER}",
-                     font=ctk.CTkFont(size=14, weight="bold")).grid(
-            row=5, column=0, pady=(18, 2))
-        ctk.CTkLabel(self.frame_info,
-                     text="Lizenz: GNU GPL v3 (siehe LICENSE) \u00b7 Third-Party-Lizenzen: THIRD_PARTY_LICENSES.md\n"
-                          "Icon: assets/spica_icon.svg (Vektor-Master) \u00b7 Technologie: Python, customtkinter, astropy, astroquery, SQLite",
-                     text_color="gray", justify="center",
-                     font=ctk.CTkFont(size=11)).grid(row=6, column=0, pady=4)
-
     # ------------------------------------------------------------ Worker
 
     def _starte_worker(self, arbeitsfunktion, fertig_callback=None):
@@ -1696,136 +1881,232 @@ class SpicaApp(ctk.CTk):
         self.worker = threading.Thread(target=run, daemon=True)
         self.worker.start()
 
+    def _starte_hintergrundjob(self, arbeitsfunktion, fertig_art: str, context=None):
+        """Startet `arbeitsfunktion` im Daemon-Thread (einheitliches Protokoll).
+
+        Rueckmeldung in der Queue:
+        - Erfolg: (fertig_art, (context, "ok", ergebnis))
+        - Fehler: (fertig_art, (context, "fehler", beschreibung)), zusaetzlich
+          eine ("log", ...)-Nachricht mit der Fehlerbeschreibung.
+        Gibt den Thread zurueck (fuer Tests / optionales Joinen).
+        """
+        def run():
+            try:
+                ergebnis = arbeitsfunktion()
+            except Exception as e:
+                beschreibung = f"{type(e).__name__}: {e}"
+                self.log_queue.put(
+                    ("log", f"{fertig_art} fehlgeschlagen: {beschreibung}"))
+                self.log_queue.put((fertig_art, (context, "fehler", beschreibung)))
+            else:
+                self.log_queue.put((fertig_art, (context, "ok", ergebnis)))
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    def _queue_dispatch(self) -> dict:
+        """Bildet Queue-Nachrichtentyp -> Handler-Methode ab."""
+        return {
+            "log": self._msg_log,
+            "fertig": self._msg_fertig,
+            "cutout_fertig": self._msg_cutout_fertig,
+            "var_fertig": self._msg_var_fertig,
+            "online_fertig": self._msg_online_fertig,
+            "tns_fertig": self._msg_tns_fertig,
+            "lightcurve_fertig": self._msg_lightcurve_fertig,
+            "spektrum_fertig": self._msg_spektrum_fertig,
+            "update_fertig": self._msg_update_fertig,
+            "update_fortschritt": self._msg_update_fortschritt,
+            "update_download_fertig": self._msg_update_download_fertig,
+            "backup_fertig": self._msg_backup_fertig,
+            "export_fertig": self._msg_export_fertig,
+        }
+
     def _queue_polling(self):
-        try:
-            while True:
+        """Holt Queue-Nachrichten ab und dispatcht sie an die Handler.
+
+        Eine Ausnahme in einem Handler wird geloggt und stoppt das Polling
+        nicht (frueher starb die Queue-Verarbeitung dabei still, weil das
+        abschliessende after() uebersprungen wurde).
+        """
+        dispatch = self._queue_dispatch()
+        while True:
+            try:
                 art, wert = self.log_queue.get_nowait()
-                if art == "log":
-                    self._log_append(wert)
-                elif art == "fertig":
-                    self._setze_scan_aktiv(False)
-                    self._aktualisiere_dashboard()
-                    if self._aktive_tab == "kandidaten":
-                        self._kandidaten_laden()
-                    if self._worker_fertig_callback:
-                        self._worker_fertig_callback()
-                elif art == "cutout_fertig":
-                    kandidat_id, ok = wert
-                    self.cutout_button.configure(
-                        state="normal", text="Cutout herunterladen")
-                    if ok and self.ausgewaehlter_kandidat is not None:
-                        frisch = self.db.kandidat_nach_id(kandidat_id)
-                        if frisch is not None:
-                            self.ausgewaehlter_kandidat = frisch
-                            self._detail_anzeigen(frisch)
-                    elif not ok:
-                        self._log_append("Cutout-Download fehlgeschlagen.")
-                elif art == "var_fertig":
-                    kandidat_id, ergebnis = wert
-                    self.var_button.configure(state="normal", text="Variabilitaet pruefen")
-                    if "fehler" in ergebnis:
-                        self.var_ergebnis.configure(text=f"Fehler: {ergebnis['fehler']}")
-                    else:
-                        baender = ergebnis.get("baender", {})
-                        details = "  ".join(
-                            f"{b}: n={d['n']} std={d['std']:.2f}"
-                            for b, d in baender.items())
-                        urteil = ("VARIABEL" if ergebnis.get("variabel")
-                                  else "nicht variabel")
-                        self.var_ergebnis.configure(
-                            text=f"{urteil} (max std={ergebnis.get('max_std', 0):.2f} mag)\n"
-                                 f"Epochen: {ergebnis.get('n_epochen', 0)}, "
-                                 f"Zeitraum: {ergebnis.get('zeitraum_tage', 0):.0f} d\n{details}")
-                        if self.ausgewaehlter_kandidat is not None:
-                            frisch = self.db.kandidat_nach_id(kandidat_id)
-                            if frisch is not None:
-                                self.ausgewaehlter_kandidat = frisch
-                                anzeige_text = self.var_ergebnis.cget("text")
-                                self._detail_anzeigen(frisch)
-                                self.var_ergebnis.configure(text=anzeige_text)
-                elif art == "online_fertig":
-                    kandidat_id, ergebnis = wert
-                    self.online_button.configure(state="normal", text="Online-Info abrufen")
-                    if "fehler" in ergebnis:
-                        self.online_text.configure(state="normal")
-                        self.online_text.delete("1.0", "end")
-                        self.online_text.insert("1.0", f"Fehler: {ergebnis['fehler']}")
-                        self.online_text.configure(state="disabled")
-                    else:
-                        self.db.online_info_setzen(
-                            kandidat_id, ergebnis["text"],
-                            pm_ra=ergebnis.get("pm_ra"),
-                            pm_dec=ergebnis.get("pm_dec"))
-                        self.online_text.configure(state="normal")
-                        self.online_text.delete("1.0", "end")
-                        self.online_text.insert("1.0", ergebnis["text"])
-                        self.online_text.configure(state="disabled")
-                        if self.ausgewaehlter_kandidat is not None:
-                            frisch = self.db.kandidat_nach_id(kandidat_id)
-                            if frisch is not None:
-                                self.ausgewaehlter_kandidat = frisch
-                elif art == "tns_fertig":
-                    kandidat_id, name, gefunden = wert
-                    self.tns_button.configure(state="normal", text="TNS pruefen")
-                    self.db.tns_setzen(kandidat_id, name if gefunden else "")
-                    if gefunden:
-                        self.tns_ergebnis.configure(
-                            text=f"TNS: {name} bekannt", text_color="#e0a030")
-                    else:
-                        self.tns_ergebnis.configure(
-                            text="TNS: kein Treffer", text_color="gray")
-                elif art == "lightcurve_fertig":
-                    kandidat_id, ok = wert
-                    self.lightcurve_button.configure(
-                        state="normal", text="Lichtkurve plotten")
-                elif art == "spektrum_fertig":
-                    kandidat_id, ok = wert
-                    self.spektrum_button.configure(
-                        state="normal", text="SDSS Spektrum")
-                elif art == "update_fertig":
-                    ergebnis = wert
-                    text = update_hinweis_text(ergebnis)
-                    if ergebnis["update_verfuegbar"]:
-                        self.dashboard_status.configure(
-                            text=text, text_color="#e0a030")
-                        self._log_append(f"UPDATE VERFUEGBAR: {ergebnis['neueste']}")
-                        # Auto-Update-Dialog nur in der installierten App
-                        # und wenn ein Setup-Asset mit Download-Link vorliegt
-                        if (self.config.update_auto_install_aktiv
-                                and getattr(sys, "frozen", False)
-                                and ergebnis.get("asset_url")):
-                            self._update_dialog_oeffnen(ergebnis)
-                    else:
-                        self.dashboard_status.configure(
-                            text=text, text_color="gray")
-                elif art == "update_fortschritt":
-                    geladen, gesamt = wert
-                    if (self._update_dlg is not None
-                            and self._update_dlg.winfo_exists()):
-                        anteil = geladen / gesamt if gesamt else 0.0
-                        self._update_fortschritt.set(min(1.0, anteil))
-                        self._update_status.configure(
-                            text=f"{geladen / 1e6:.1f} / {gesamt / 1e6:.0f} MB",
-                            text_color="gray")
-                elif art == "update_download_fertig":
-                    self._update_download_auswerten(wert)
-                elif art == "backup_fertig":
-                    pfad = wert
-                    if pfad:
-                        self.dashboard_status.configure(
-                            text=f"Backup erstellt: {pfad.name}", text_color="gray")
-                        self._log_append(f"Backup: {pfad}")
-                    else:
-                        self.dashboard_status.configure(
-                            text="Backup fehlgeschlagen.", text_color="#a53f3f")
-        except queue.Empty:
-            pass
-        self.after(100, self._queue_polling)
+            except queue.Empty:
+                break
+            handler = dispatch.get(art)
+            if handler is None:
+                log.warning("Unbekannte Queue-Nachricht ignoriert: %r", art)
+                continue
+            try:
+                handler(wert)
+            except Exception:
+                log.exception("Fehler beim Verarbeiten der Queue-Nachricht %r", art)
+        self.after(POLL_INTERVALL_MS, self._queue_polling)
+
+    # --- Queue-Handler (laufen im GUI-Thread) ---------------------------------
+
+    def _msg_log(self, wert):
+        self._log_append(wert)
+
+    def _msg_fertig(self, _wert):
+        self._setze_scan_aktiv(False)
+        self._aktualisiere_dashboard()
+        if self._aktive_tab == "kandidaten":
+            self._kandidaten_laden()
+        if self._worker_fertig_callback:
+            self._worker_fertig_callback()
+
+    def _msg_cutout_fertig(self, wert):
+        kandidat_id, status, ok = wert
+        self.cutout_button.configure(state="normal", text="Cutout herunterladen")
+        if status != "ok":
+            ok = False
+        if ok and self.ausgewaehlter_kandidat is not None:
+            frisch = self.db.kandidat_nach_id(kandidat_id)
+            if frisch is not None:
+                self.ausgewaehlter_kandidat = frisch
+                self._detail_anzeigen(frisch)
+        elif not ok:
+            self._log_append("Cutout-Download fehlgeschlagen.")
+
+    def _msg_var_fertig(self, wert):
+        kandidat_id, status, ergebnis = wert
+        self.var_button.configure(state="normal", text="Variabilitaet pruefen")
+        if status == "fehler":
+            self.var_ergebnis.configure(text=f"Fehler: {ergebnis}")
+            return
+        baender = ergebnis.get("baender", {})
+        details = "  ".join(
+            f"{b}: n={d['n']} std={d['std']:.2f}"
+            for b, d in baender.items())
+        urteil = ("VARIABEL" if ergebnis.get("variabel")
+                  else "nicht variabel")
+        self.var_ergebnis.configure(
+            text=f"{urteil} (max std={ergebnis.get('max_std', 0):.2f} mag)\n"
+                 f"Epochen: {ergebnis.get('n_epochen', 0)}, "
+                 f"Zeitraum: {ergebnis.get('zeitraum_tage', 0):.0f} d\n{details}")
+        if self.ausgewaehlter_kandidat is not None:
+            frisch = self.db.kandidat_nach_id(kandidat_id)
+            if frisch is not None:
+                self.ausgewaehlter_kandidat = frisch
+                anzeige_text = self.var_ergebnis.cget("text")
+                self._detail_anzeigen(frisch)
+                self.var_ergebnis.configure(text=anzeige_text)
+
+    def _online_text_zeigen(self, text: str):
+        """Schreibt Text in die Online-Info-Box (danach wieder read-only)."""
+        self.online_text.configure(state="normal")
+        self.online_text.delete("1.0", "end")
+        self.online_text.insert("1.0", text)
+        self.online_text.configure(state="disabled")
+
+    def _msg_online_fertig(self, wert):
+        kandidat_id, status, ergebnis = wert
+        self.online_button.configure(state="normal", text="Online-Info abrufen")
+        if status == "fehler":
+            self._online_text_zeigen(f"Fehler: {ergebnis}")
+            return
+        self.db.online_info_setzen(
+            kandidat_id, ergebnis["text"],
+            pm_ra=ergebnis.get("pm_ra"),
+            pm_dec=ergebnis.get("pm_dec"))
+        self._online_text_zeigen(ergebnis["text"])
+        if self.ausgewaehlter_kandidat is not None:
+            frisch = self.db.kandidat_nach_id(kandidat_id)
+            if frisch is not None:
+                self.ausgewaehlter_kandidat = frisch
+
+    def _msg_tns_fertig(self, wert):
+        kandidat_id, status, ergebnis = wert
+        self.tns_button.configure(state="normal", text="TNS pruefen")
+        if status == "fehler":
+            # Nicht als "geprueft" verbuchen - ein spaeterer Versuch darf
+            # wieder laufen, statt ein Fehlschlag als "kein Treffer" zu gelten.
+            self.tns_ergebnis.configure(text="TNS: Abfrage fehlgeschlagen",
+                                        text_color=FARBE_FEHLER)
+            return
+        name, gefunden = ergebnis
+        self.db.tns_setzen(kandidat_id, name if gefunden else "")
+        if gefunden:
+            self.tns_ergebnis.configure(
+                text=f"TNS: {name} bekannt", text_color=FARBE_WARNUNG)
+        else:
+            self.tns_ergebnis.configure(
+                text="TNS: kein Treffer", text_color=FARBE_GRAU)
+
+    def _msg_lightcurve_fertig(self, _wert):
+        self.lightcurve_button.configure(state="normal", text="Lichtkurve plotten")
+
+    def _msg_spektrum_fertig(self, _wert):
+        self.spektrum_button.configure(state="normal", text="SDSS Spektrum")
+
+    def _msg_update_fertig(self, wert):
+        _context, status, ergebnis = wert
+        if status == "fehler":
+            self.dashboard_status.configure(
+                text=f"Update-Pruefung fehlgeschlagen: {ergebnis}",
+                text_color=FARBE_FEHLER)
+            return
+        text = update_hinweis_text(ergebnis)
+        if ergebnis["update_verfuegbar"]:
+            self.dashboard_status.configure(
+                text=text, text_color=FARBE_WARNUNG)
+            self._log_append(f"UPDATE VERFUEGBAR: {ergebnis['neueste']}")
+            # Auto-Update-Dialog nur in der installierten App
+            # und wenn ein Setup-Asset mit Download-Link vorliegt
+            if (self.config.update_auto_install_aktiv
+                    and getattr(sys, "frozen", False)
+                    and ergebnis.get("asset_url")):
+                self._update_dialog_oeffnen(ergebnis)
+        else:
+            self.dashboard_status.configure(
+                text=text, text_color=FARBE_GRAU)
+
+    def _msg_update_fortschritt(self, wert):
+        geladen, gesamt = wert
+        if (self._update_dlg is not None
+                and self._update_dlg.winfo_exists()):
+            anteil = geladen / gesamt if gesamt else 0.0
+            self._update_fortschritt.set(min(1.0, anteil))
+            self._update_status.configure(
+                text=f"{geladen / 1e6:.1f} / {gesamt / 1e6:.0f} MB",
+                text_color=FARBE_GRAU)
+
+    def _msg_update_download_fertig(self, wert):
+        _context, status, res = wert
+        if status == "fehler":
+            res = {"erfolg": False, "fehler": res}
+        self._update_download_auswerten(res)
+
+    def _msg_backup_fertig(self, wert):
+        _context, status, pfad = wert
+        if status == "fehler":
+            self.dashboard_status.configure(
+                text=f"Backup fehlgeschlagen: {pfad}", text_color=FARBE_FEHLER)
+        elif pfad:
+            self.dashboard_status.configure(
+                text=f"Backup erstellt: {pfad.name}", text_color=FARBE_GRAU)
+            self._log_append(f"Backup: {pfad}")
+        else:
+            self.dashboard_status.configure(
+                text="Backup fehlgeschlagen.", text_color=FARBE_FEHLER)
 
     # ------------------------------------------------------------- Ende
 
     def _beenden(self):
         self.stop_event.set()
+        worker = self.worker
+        if worker is not None and worker.is_alive():
+            # Kurz auf eine laufende Kachel warten, damit kein Schreibzugriff
+            # mitten im Schliessen abgebrochen wird (WAL federt Rest ab).
+            worker.join(timeout=2.0)
+        speichere_fensterzustand(self.config, {
+            "geometrie": self.geometry(),
+            "tab": self._aktive_tab,
+        })
         try:
             self.db.close()
         except Exception:

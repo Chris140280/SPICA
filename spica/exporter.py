@@ -2,7 +2,9 @@
 
 Alle drei Formate exportieren dieselbe umfassende Spaltenmenge.
 Die Funktionen sind reine Transformationen (Mappings -> Datei)
-und damit ohne GUI/netz testbar.
+und damit ohne GUI/netz testbar. Bei großen Listen kann der Export
+ueber `export_pro_kachel` in eine Datei pro HEALPix-Kachel aufgeteilt
+werden (plus index.csv als Uebersicht).
 """
 
 #
@@ -110,24 +112,17 @@ def export_xml(rows, pfad) -> Path:
 
 
 def export_html(rows, pfad, titel: str = "SPICA Kandidaten") -> Path:
-    """Schreibt die Kandidaten als eigenstaendige HTML-Tabelle."""
+    """Schreibt die Kandidaten als eigenstaendige HTML-Tabelle.
+
+    Schreiben erfolgt zeilenweise (Streaming), damit auch sehr grosse
+    Listen nicht als ein einzelner String im Speicher landen.
+    """
     pfad = Path(pfad)
     zeitstempel = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
     kopf = "".join(f"<th>{html.escape(label)}</th>" for _, label in SPALTEN)
-    zeilen = []
-    for row in rows:
-        zellen = []
-        for key, _ in SPALTEN:
-            wert = _wert(row, key)
-            if wert is None:
-                zellen.append("<td></td>")
-            else:
-                text = html.escape(str(wert)).replace("\n", "<br>")
-                zellen.append(f"<td>{text}</td>")
-        zeilen.append("<tr>" + "".join(zellen) + "</tr>")
 
-    inhalt = f"""<!DOCTYPE html>
+    with open(pfad, "w", encoding="utf-8") as f:
+        f.write(f"""<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="utf-8">
@@ -149,10 +144,75 @@ tr:nth-child(even) {{ background: #f4f4f4; }}
 <table>
 <thead><tr>{kopf}</tr></thead>
 <tbody>
-{''.join(zeilen)}
-</tbody>
+""")
+        for row in rows:
+            zellen = []
+            for key, _ in SPALTEN:
+                wert = _wert(row, key)
+                if wert is None:
+                    zellen.append("<td></td>")
+                else:
+                    text = html.escape(str(wert)).replace("\n", "<br>")
+                    zellen.append(f"<td>{text}</td>")
+            f.write("<tr>" + "".join(zellen) + "</tr>\n")
+        f.write("""</tbody>
 </table>
 </body>
-</html>"""
-    pfad.write_text(inhalt, encoding="utf-8")
+</html>""")
     return pfad
+
+
+def gruppiere_nach_kachel(rows) -> dict:
+    """Gruppiert Kandidaten nach pixel_id (HEALPix-Kachel).
+
+    Zeilen ohne Kachel-Angabe landen unter dem Schluessel None.
+    """
+    gruppen: dict = {}
+    for row in rows:
+        kachel = _wert(row, "pixel_id")
+        gruppen.setdefault(kachel, []).append(row)
+    return gruppen
+
+
+def export_pro_kachel(rows, ordner, format_name: str) -> list[Path]:
+    """Exportiert die Kandidaten in eine Datei pro Kachel in `ordner`.
+
+    Dateinamen: kachel_<pixel_id>.<ext> (Zeilen ohne Kachel: ohne_kachel.<ext>).
+    Zusaetzlich wird eine index.csv (Kachel, Anzahl, Datei) geschrieben.
+    Liefert die Liste aller geschriebenen Dateien (inkl. Index).
+    """
+    fmt = format_name.lower()
+    funktion = {"csv": export_csv, "html": export_html, "xml": export_xml}[fmt]
+    ext = {"csv": ".csv", "html": ".html", "xml": ".xml"}[fmt]
+
+    ordner = Path(ordner)
+    ordner.mkdir(parents=True, exist_ok=True)
+
+    gruppen = gruppiere_nach_kachel(rows)
+    dateien: list[Path] = []
+    index_zeilen: list[tuple] = []
+    # numerische Kacheln zuerst (aufsteigend), ohne_Kachel zuletzt
+    for kachel in sorted(gruppen, key=lambda k: (k is None, k)):
+        gruppe = gruppen[kachel]
+        if kachel is None:
+            name = f"ohne_kachel{ext}"
+            titel_kachel = "ohne Kachel"
+        else:
+            name = f"kachel_{kachel}{ext}"
+            titel_kachel = str(kachel)
+        pfad = ordner / name
+        if fmt == "html":
+            funktion(gruppe, pfad, titel=f"SPICA Kandidaten - Kachel {titel_kachel}")
+        else:
+            funktion(gruppe, pfad)
+        dateien.append(pfad)
+        index_zeilen.append((kachel if kachel is not None else "",
+                             len(gruppe), name))
+
+    index_pfad = ordner / "index.csv"
+    with open(index_pfad, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Kachel", "Anzahl", "Datei"])
+        writer.writerows(index_zeilen)
+    dateien.append(index_pfad)
+    return dateien

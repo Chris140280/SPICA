@@ -213,11 +213,13 @@ class Crawler:
                      "Fallback auf astroquery-Kegelsuche.")
         return self._anfrage(self.gaia.abfrage, coord, radius)
 
-    def bearbeite_kachel(self, pixel_id: int) -> str:
-        cfg = self.config
-        coord = self.raster.kachel_zentrum(pixel_id)
-        radius = self.raster.suchradius
+    def _kachel_geometrie_status(self, pixel_id: int, coord) -> str | None:
+        """Prueft Fussabdruck, galaktische Breite und Polkappe.
 
+        Liefert den fruehen Exit-Status (bereits in der DB markiert) oder
+        None, wenn die Kachel bearbeitet werden soll.
+        """
+        cfg = self.config
         if not self.raster.im_panstarrs_fussabdruck(coord, cfg.dec_min_panstarrs):
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_AUSSERHALB,
                                     f"dec={coord.dec.deg:.2f} < {cfg.dec_min_panstarrs}")
@@ -237,30 +239,92 @@ class Crawler:
                 f"dec={coord.dec.deg:.2f} > {cfg.max_dec} (Polkappe)")
             return STATUS_UEBERSPRUNGEN
 
-        log.info("Kachel %d (RA %.2f, DEC %.2f)", pixel_id, coord.ra.deg, coord.dec.deg)
+        return None
 
-        # 1. Pan-STARRS (serverseitiger nDetections-Filter)
+    def _lade_ps1_gefiltert(self, pixel_id: int, coord, radius):
+        """Laedt PS1-Objekte und wendet Qualitaets-/Helligkeitsfilter an.
+
+        Liefert (ps_roh, ps); ist ps None, wurde die Kachel frueh als
+        STATUS_FERTIG markiert und ist erledigt.
+        """
+        cfg = self.config
         ps_roh = self._anfrage(self.panstarrs.abfrage, coord, radius)
         if ps_roh is None or len(ps_roh) == 0:
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG, "keine PS1-Objekte")
-            return STATUS_FERTIG
+            return ps_roh, None
 
         ps = self.panstarrs.qualitaetsfilter(ps_roh, cfg.min_detections)
         if ps is None or len(ps) == 0:
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG,
                                     f"{len(ps_roh)} Objekte, keine nach Qualitaetsfilter")
-            return STATUS_FERTIG
+            return ps_roh, None
 
         ps = self.panstarrs.helligkeitsfilter(ps, cfg.kandidaten_max_mag_r)
         if ps is None or len(ps) == 0:
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG,
                                     "keine Objekte nach Helligkeitsfilter")
+            return ps_roh, None
+
+        return ps_roh, ps
+
+    def _referenzen_startklar(self, pixel_id: int, ps, coord, radius):
+        """Fragt Referenzkataloge ab und prueft deren Verfuegbarkeit.
+
+        Liefert (exit_status, ref, gaia_coords): exit_status ist None bei
+        Erfolg; sonst ist der Status bereits in der DB markiert und ref bzw.
+        gaia_coords sind None. gaia_coords enthaelt die Gaia-Positionen
+        optional auf die PS1-Epoche propagiert (gegen Scheinkandidaten
+        durch schnelle Wanderer); wird fuer Limit-Abgleich, Konflikt- und
+        Artefakt-Check gleichermassen verwendet.
+        """
+        cfg = self.config
+        ref = self._frage_referenzen(ps, coord, radius)
+        simbad_tab, simbad_ok = ref["simbad"]
+        gaia_tab, gaia_ok, gaia_abgeschnitten = ref["gaia"]
+        ned_tab, ned_ok = ref["ned"]
+
+        if gaia_abgeschnitten:
+            log.warning("Kachel %d: Gaia-Ergebnis am ROW_LIMIT (%d) - Kachel uebersprungen.",
+                        pixel_id, cfg.gaia_row_limit)
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FEHLER, "Gaia ROW_LIMIT erreicht")
+            return STATUS_FEHLER, None, None
+
+        limit_kataloge_ok = sum([simbad_ok, gaia_ok, ned_ok])
+        if limit_kataloge_ok == 0:
+            log.warning("Kachel %d: kein Limit-Katalog erreichbar - Kachel bleibt offen.", pixel_id)
+            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_REFERENZ_FEHLT,
+                                    "SIMBAD/Gaia/NED alle nicht erreichbar")
+            return STATUS_REFERENZ_FEHLT, None, None
+
+        gaia_coords = None
+        if gaia_ok and gaia_tab is not None and len(gaia_tab) > 0:
+            gaia_coords = self.gaia.skycoord_fuer_abgleich(gaia_tab, cfg)
+
+        return None, ref, gaia_coords
+
+    def bearbeite_kachel(self, pixel_id: int) -> str:
+        cfg = self.config
+        coord = self.raster.kachel_zentrum(pixel_id)
+        radius = self.raster.suchradius
+
+        # Phase 1: Geometrie-Vorpruefung (Fussabdruck, |b|, Polkappe)
+        status = self._kachel_geometrie_status(pixel_id, coord)
+        if status is not None:
+            return status
+
+        log.info("Kachel %d (RA %.2f, DEC %.2f)", pixel_id, coord.ra.deg, coord.dec.deg)
+
+        # Phase 2: Pan-STARRS laden und filtern (serverseitiger nDetections-Filter)
+        ps_roh, ps = self._lade_ps1_gefiltert(pixel_id, coord, radius)
+        if ps is None:
             return STATUS_FERTIG
 
-        # 2. Referenzkataloge (Limit-Kataloge + Bonus-Kataloge)
+        # Phase 3: Referenzkataloge abfragen und Verfuegbarkeit pruefen.
         #    Optional parallel pro Kachel; das pro-Host-Rate-Limit
         #    serialisiert Anfragen an denselben Archiv-Host.
-        ref = self._frage_referenzen(ps, coord, radius)
+        status, ref, gaia_coords = self._referenzen_startklar(pixel_id, ps, coord, radius)
+        if status is not None:
+            return status
         simbad_tab, simbad_ok = ref["simbad"]
         gaia_tab, gaia_ok, gaia_abgeschnitten = ref["gaia"]
         ned_tab, ned_ok = ref["ned"]
@@ -272,30 +336,9 @@ class Crawler:
         erosita_tab, erosita_ok = ref.get("erosita", (None, False))
         tycho_tab, tycho_ok = ref.get("tycho", (None, False))
 
-        if gaia_abgeschnitten:
-            log.warning("Kachel %d: Gaia-Ergebnis am ROW_LIMIT (%d) - Kachel uebersprungen.",
-                        pixel_id, cfg.gaia_row_limit)
-            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FEHLER, "Gaia ROW_LIMIT erreicht")
-            return STATUS_FEHLER
-
-        limit_kataloge_ok = sum([simbad_ok, gaia_ok, ned_ok])
-        if limit_kataloge_ok == 0:
-            log.warning("Kachel %d: kein Limit-Katalog erreichbar - Kachel bleibt offen.", pixel_id)
-            self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_REFERENZ_FEHLT,
-                                    "SIMBAD/Gaia/NED alle nicht erreichbar")
-            return STATUS_REFERENZ_FEHLT
-
-        # 3. Abgleich mit Gruenden
+        # Phase 4: Abgleich mit Gruenden
         quellen = self.panstarrs.skycoord(ps)
         best_mag = self.panstarrs.beste_psf_mag(ps)
-
-        # Gaia-Koordinaten einmal bauen: optional mit Eigenbewegung auf die
-        # PS1-Epoche propagiert (verhindert Scheinkandidaten durch schnelle
-        # Wanderer). Wird fuer Limit-Abgleich, Konflikt- und Artefakt-Check
-        # gleichermassen verwendet.
-        gaia_coords = None
-        if gaia_ok and gaia_tab is not None and len(gaia_tab) > 0:
-            gaia_coords = self.gaia.skycoord_fuer_abgleich(gaia_tab, cfg)
 
         referenzen_mit_limit = {}
         if simbad_ok and simbad_tab is not None:

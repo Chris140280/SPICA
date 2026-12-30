@@ -147,6 +147,14 @@ class Datenbank:
         self.conn.executescript(SCHEMA)
         self._migriere()
         self.conn.executescript(INDIZES)
+        # Pixel-Index nur anlegen, wenn die Spalte existiert - sehr alte
+        # Datenbanken haben pixel_id noch nicht (gehoert nicht zur Migration).
+        spalten = {row["name"] for row in self.conn.execute(
+            "PRAGMA table_info(kandidaten)")}
+        if "pixel_id" in spalten:
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_kandidaten_pixel "
+                "ON kandidaten (verworfen, pixel_id)")
         self.conn.commit()
 
     def _migriere(self):
