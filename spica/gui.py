@@ -846,7 +846,9 @@ class SpicaApp(ctk.CTk):
         cfg = self.config
         felder = [
             ("kandidaten_max_mag_r", "Max. Magnitude (leer = aus)", "22.5"),
-            ("match_radius_arcsec", "Match-Radius [arcsec]", "3.0"),
+            ("match_radius_arcsec", "Match-Radius Gaia/Bonus [arcsec]", "5.0"),
+            ("simbad_match_radius_arcsec", "Match-Radius SIMBAD [arcsec]", "15.0"),
+            ("ned_match_radius_arcsec", "Match-Radius NED [arcsec]", "15.0"),
             ("min_detections", "Min. Detektionen (PS1)", "2"),
             ("extended_schwelle", "Morphologie-Schwelle (PSF-Kron)", "0.05"),
             ("variabilitaet_schwelle_mag", "Variabilitaets-Schwelle [mag]", "0.3"),
@@ -1438,12 +1440,17 @@ class SpicaApp(ctk.CTk):
 
         pfad = row["cutout_pfad"]
         if pfad and Path(pfad).exists():
-            self._cutout_ref = ctk.CTkImage(
+            # Reihenfolge wichtig: erst Label auf neues Image umkonfigurieren,
+            # dann alte Referenz freigeben. Bei umgekehrter Reihenfolge wird
+            # der alte CTkImage garbage-collected, waehrend das Label noch
+            # darauf zeigt -> TclError: image "pyimageN" doesn't exist.
+            neu = ctk.CTkImage(
                 light_image=Image.open(pfad), size=(220, 220))
-            self.cutout_label.configure(image=self._cutout_ref, text="")
+            self.cutout_label.configure(image=neu, text="")
+            self._cutout_ref = neu
         else:
-            self._cutout_ref = None
             self.cutout_label.configure(image=None, text="Kein Cutout vorhanden")
+            self._cutout_ref = None
 
         for btn in (self.cutout_button, self.var_button, self.lightcurve_button,
                     self.spektrum_button, self.btn_interessant,

@@ -219,7 +219,11 @@ def online_info_abfragen(config: SpicaConfig, ra_deg: float, dec_deg: float,
     """
     coord = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg, frame="icrs")
     radius = suchradius_arcsec * u.arcsec
-    match_radius = config.match_radius_arcsec
+    # Katalogspezifische Match-Radien (SIMBAD/NED ohne PM-Korrektur
+    # brauchen grosszuegigere Radien, siehe Config).
+    match_radius_simbad = config.simbad_match_radius_arcsec
+    match_radius_ned = config.ned_match_radius_arcsec
+    match_radius_gaia = config.match_radius_arcsec
 
     simbad = simbad or SimbadKatalog(config)
     ned = ned or NedKatalog(config)
@@ -233,7 +237,7 @@ def online_info_abfragen(config: SpicaConfig, ra_deg: float, dec_deg: float,
     try:
         tab, ok = simbad.abfrage(coord, radius)
         if ok and tab is not None:
-            text, gefunden = _simbad_zusammenfassung(tab, match_radius, coord)
+            text, gefunden = _simbad_zusammenfassung(tab, match_radius_simbad, coord)
             if gefunden:
                 zeilen.append(text)
                 treffer["simbad"] = True
@@ -248,7 +252,7 @@ def online_info_abfragen(config: SpicaConfig, ra_deg: float, dec_deg: float,
     try:
         tab, ok = ned.abfrage(coord, radius)
         if ok and tab is not None:
-            text, gefunden = _ned_zusammenfassung(tab, match_radius, coord)
+            text, gefunden = _ned_zusammenfassung(tab, match_radius_ned, coord)
             if gefunden:
                 zeilen.append(text)
                 treffer["ned"] = True
@@ -264,7 +268,7 @@ def online_info_abfragen(config: SpicaConfig, ra_deg: float, dec_deg: float,
         tab, ok, _ = gaia.abfrage(coord, radius)
         if ok and tab is not None:
             text, gefunden, pm_ra, pm_dec = _gaia_zusammenfassung(
-                tab, match_radius, coord)
+                tab, match_radius_gaia, coord)
             if gefunden:
                 zeilen.append(text)
                 treffer["gaia"] = True

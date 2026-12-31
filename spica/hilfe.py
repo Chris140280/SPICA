@@ -278,7 +278,9 @@ Ein Objekt gilt nur als „Kataloglücke", wenn es HELLER als die Vollständigke
 ## Kandidatenfilter
 - kandidaten_max_mag_r: Helligkeitsgrenze für Kandidaten (leer = aus).
 - min_detections: Mindestzahl PS1-Detektionen (Standard 2).
-- match_radius_arcsec: Abgleichsradius für Kataloge (Standard 3,0″).
+- match_radius_arcsec: Abgleichsradius für Gaia (PM-korrigiert) und Bonus-Kataloge (Standard 5,0″).
+- simbad_match_radius_arcsec: Grosszuegigerer Radius fuer SIMBAD (Standard 15″), da SIMBAD keine Eigenbewegungen liefert und die J2000-Koordinaten gegenueber PS1 (~2014) um μ × 14 Jahre verschoben sind.
+- ned_match_radius_arcsec: Dto. fuer NED (Standard 15″).
 - extended_schwelle: Morphologie-Schwelle PSF−Kron (Standard 0,05).
 - Farbfenster: farbe_gr_min/max, farbe_ri_min/max begrenzen den stellaren Ort.
 

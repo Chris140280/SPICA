@@ -57,7 +57,7 @@ from .catalogs.gaia import GaiaKatalog
 from .catalogs.ned import NedKatalog
 from .catalogs.irsa import AllWiseKatalog, TwoMassKatalog, CatWiseKatalog
 from .catalogs.sdss import SdssKatalog
-from .catalogs.tap_catalogs import VlassKatalog, ErositaKatalog
+from .catalogs.tap_catalogs import VlassKatalog, ErositaKatalog, NvssKatalog
 from .catalogs.skybot import SkybotKatalog, zeit_aus_obstime
 from .catalogs.tycho import TychoKatalog
 from .catalogs.fremdsurveys import DecalsKatalog, UnwiseKatalog, GaiaXpKatalog
@@ -100,6 +100,7 @@ class Crawler:
         self.catwise = CatWiseKatalog(config)
         self.vlass = VlassKatalog(config)
         self.erosita = ErositaKatalog(config)
+        self.nvss = NvssKatalog(config)
         self.skybot = SkybotKatalog(config)
         self.tycho = TychoKatalog(config)
         self.decals = DecalsKatalog(config)
@@ -172,6 +173,9 @@ class Crawler:
         if cfg.nutze_vlass:
             jobs.append(("vlass", lambda: self._anfrage(
                 self.vlass.abfrage, coord, radius)))
+        if cfg.nutze_nvss:
+            jobs.append(("nvss", lambda: self._anfrage(
+                self.nvss.abfrage, coord, radius)))
         if cfg.nutze_erosita:
             jobs.append(("erosita", lambda: self._anfrage(
                 self.erosita.abfrage, coord, radius)))
@@ -258,7 +262,8 @@ class Crawler:
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG, "keine PS1-Objekte")
             return ps_roh, None
 
-        ps = self.panstarrs.qualitaetsfilter(ps_roh, cfg.min_detections)
+        ps = self.panstarrs.qualitaetsfilter(ps_roh, cfg.min_detections,
+                                             cfg.objinfoflag_filter_mask)
         if ps is None or len(ps) == 0:
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FERTIG,
                                     f"{len(ps_roh)} Objekte, keine nach Qualitaetsfilter")
@@ -294,16 +299,20 @@ class Crawler:
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FEHLER, "Gaia ROW_LIMIT erreicht")
             return STATUS_FEHLER, None, None
 
-        limit_kataloge_ok = sum([simbad_ok, gaia_ok, ned_ok])
-        if limit_kataloge_ok == 0:
-            log.warning("Kachel %d: kein Limit-Katalog erreichbar - Kachel bleibt offen.", pixel_id)
+        # Gaia ist jetzt der EINZIGE Limit-Katalog. Ohne Gaia ist kein
+        # sinnvoller Abgleich moeglich (SIMBAD/NED sind nur noch Bonus).
+        if not gaia_ok:
+            log.warning("Kachel %d: Gaia nicht erreichbar - Kachel bleibt offen.", pixel_id)
             self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_REFERENZ_FEHLT,
-                                    "SIMBAD/Gaia/NED alle nicht erreichbar")
+                                    "Gaia nicht erreichbar")
             return STATUS_REFERENZ_FEHLT, None, None
 
         gaia_coords = None
-        if gaia_ok and gaia_tab is not None and len(gaia_tab) > 0:
+        if gaia_tab is not None and len(gaia_tab) > 0:
             gaia_coords = self.gaia.skycoord_fuer_abgleich(gaia_tab, cfg)
+        else:
+            log.warning("Kachel %d: Gaia lieferte 0 Quellen - "
+                        "Abgleich ohne Limit-Katalog.", pixel_id)
 
         return None, ref, gaia_coords
 
@@ -363,6 +372,7 @@ class Crawler:
         sdss_tab, sdss_ok = ref.get("sdss", (None, False))
         catwise_tab, catwise_ok = ref.get("catwise", (None, False))
         vlass_tab, vlass_ok = ref.get("vlass", (None, False))
+        nvss_tab, nvss_ok = ref.get("nvss", (None, False))
         erosita_tab, erosita_ok = ref.get("erosita", (None, False))
         tycho_tab, tycho_ok = ref.get("tycho", (None, False))
 
@@ -372,24 +382,32 @@ class Crawler:
             ("simbad", simbad_ok), ("gaia", gaia_ok), ("ned", ned_ok),
             ("allwise", allwise_ok), ("twomass", twomass_ok),
             ("sdss", sdss_ok), ("catwise", catwise_ok), ("vlass", vlass_ok),
+            ("nvss", nvss_ok),
             ("erosita", erosita_ok), ("tycho", tycho_ok)) if ok])
 
         # Phase 4: Abgleich mit Gruenden
         quellen = self.panstarrs.skycoord(ps)
-        best_mag = self.panstarrs.beste_psf_mag(ps)
+        # r-Band statt beste_psf_mag (Minimum ueber g/r/i) fuer Limit-
+        # Vergleiche: beste_psf_mag ist systematisch zu hell und erzeugt
+        # Kandidatenflut (siehe PanstarrsKatalog.referenz_mag).
+        best_mag = self.panstarrs.referenz_mag(ps)
 
+        # Nur noch Gaia als Limit-Katalog: Gaia ist die einzige
+        # vollstaendige Durchmusterung. SIMBAD (bibliografisch) und NED
+        # (extragalaktisch) sind KEINE vollstaendigen Kataloge — als
+        # Limit-Kataloge erzeugten sie massenhaft "luecke"-Fehlalarme.
+        # Sie laufen jetzt als Bonus-Kataloge: Treffer verwirft, Fehlen
+        # zaehlt nicht als Grund.
         referenzen_mit_limit = {}
-        if simbad_ok and simbad_tab is not None:
-            referenzen_mit_limit["simbad"] = (
-                self.simbad.skycoord(simbad_tab), cfg.katalog_limits.get("simbad", 20.0))
         if gaia_coords is not None:
             referenzen_mit_limit["gaia"] = (
-                gaia_coords, cfg.katalog_limits.get("gaia", 21.0))
-        if ned_ok and ned_tab is not None:
-            referenzen_mit_limit["ned"] = (
-                self.ned.skycoord(ned_tab), cfg.katalog_limits.get("ned", 20.0))
+                gaia_coords, cfg.katalog_limits.get("gaia", 20.0))
 
         bonus_referenzen = {}
+        if simbad_ok and simbad_tab is not None:
+            bonus_referenzen["simbad"] = self.simbad.skycoord(simbad_tab)
+        if ned_ok and ned_tab is not None:
+            bonus_referenzen["ned"] = self.ned.skycoord(ned_tab)
         if allwise_ok and allwise_tab is not None:
             bonus_referenzen["allwise"] = self.allwise.skycoord(allwise_tab)
         if twomass_ok and twomass_tab is not None:
@@ -400,16 +418,26 @@ class Crawler:
             bonus_referenzen["catwise"] = self.catwise.skycoord(catwise_tab)
         if vlass_ok and vlass_tab is not None:
             bonus_referenzen["vlass"] = self.vlass.skycoord(vlass_tab)
+        if nvss_ok and nvss_tab is not None:
+            bonus_referenzen["nvss"] = self.nvss.skycoord(nvss_tab)
         if erosita_ok and erosita_tab is not None:
             bonus_referenzen["erosita"] = self.erosita.skycoord(erosita_tab)
         if tycho_ok and tycho_tab is not None:
             # lokaler Offline-Katalog: Treffer verwirft sofort, ganz ohne Netz
             bonus_referenzen["tycho"] = self.tycho.skycoord(tycho_tab)
 
+        # Katalogspezifische Match-Radien: SIMBAD/NED/Tycho ohne PM-Korrektur
+        # brauchen grosszuegigere Radien (J2000/~1991 vs. PS1 ~2014, siehe Config).
+        match_radien = {
+            "simbad": cfg.simbad_match_radius_arcsec,
+            "ned": cfg.ned_match_radius_arcsec,
+            "tycho": cfg.tycho_match_radius_arcsec,
+        }
         abgleich = analysiere_abgleich(
             quellen, best_mag, referenzen_mit_limit, bonus_referenzen,
             cfg.match_radius_arcsec,
             match_modus=cfg.match_modus,
+            match_radien=match_radien,
             lr_kontakte=self._lr_kontakte(
                 referenzen_mit_limit, bonus_referenzen, radius, cfg))
 
@@ -490,7 +518,11 @@ class Crawler:
              int(bool(erweitert[i])), pixel_id,
              int(simbad_ok), int(gaia_ok), int(ned_ok),
              int(allwise_ok), int(twomass_ok), int(sdss_ok),
-             int(catwise_ok), int(vlass_ok), int(erosita_ok),
+             # vlass_geprueft-Spalte wird fuer NVSS mitverwendet:
+             # VLASS ist per Default aus, NVSS ist der Ersatz im
+             # gleichen Frequenzband (1,4 GHz). Bei aktiviertem VLASS
+             # gilt: vlass_ok ODER nvss_ok.
+             int(catwise_ok), int(vlass_ok or nvss_ok), int(erosita_ok),
              gruende_k[i], _or_none(g_r_k[i]), _or_none(r_i_k[i]))
             for i in range(len(kandidaten))
         ]
@@ -502,10 +534,10 @@ class Crawler:
 
         log.info("Kachel %d: %d PS1-Objekte, %d nach Filtern, %d Kandidaten "
                  "(%d neu, %d bereits bekannt), Referenzen: SIMBAD=%s Gaia=%s NED=%s "
-                 "AllWISE=%s 2MASS=%s SDSS=%s CatWISE=%s VLASS=%s eROSITA=%s",
+                 "AllWISE=%s 2MASS=%s SDSS=%s CatWISE=%s VLASS=%s NVSS=%s eROSITA=%s",
                  pixel_id, len(ps_roh), len(ps), len(kandidaten), neu, bestehend,
                  simbad_ok, gaia_ok, ned_ok, allwise_ok, twomass_ok, sdss_ok,
-                 catwise_ok, vlass_ok, erosita_ok)
+                 catwise_ok, vlass_ok, nvss_ok, erosita_ok)
 
         # 8. Optional Cutouts
         self._lade_cutouts(pixel_id)
@@ -809,14 +841,24 @@ class Crawler:
         client = {"simbad": self.simbad, "gaia": self.gaia, "ned": self.ned,
                   "allwise": self.allwise, "twomass": self.twomass,
                   "sdss": self.sdss, "catwise": self.catwise,
-                  "vlass": self.vlass, "erosita": self.erosita}[katalog]
+                  "vlass": self.vlass, "nvss": self.nvss, "erosita": self.erosita}[katalog]
+        # Katalogspezifischer Verwerf-Radius: SIMBAD/NED ohne PM-Korrektur
+        # brauchen grosszuegigere Radien als Gaia (PM-korrigiert) und die
+        # Bonus-Kataloge. Der Suchradius (1') muss groesser sein als der
+        # Verwerf-Radius, damit PM-Sterne ueberhaupt gefunden werden.
+        verwerf_radius_arcsec = {
+            "simbad": cfg.simbad_match_radius_arcsec,
+            "ned": cfg.ned_match_radius_arcsec,
+            "tycho": cfg.tycho_match_radius_arcsec,
+        }.get(katalog, cfg.match_radius_arcsec)
+        suchradius = max(1.0 * u.arcmin,
+                         2.0 * verwerf_radius_arcsec * u.arcsec)
         geprueft = 0
         for row in offen:
             if stop_event is not None and stop_event.is_set():
                 log.info("Stop angefordert - Nachpruefung abgebrochen.")
                 break
             coord = SkyCoord(ra=row["ra"] * u.deg, dec=row["dec"] * u.deg, frame="icrs")
-            suchradius = 1.0 * u.arcmin
             try:
                 if katalog == "gaia":
                     tab, ok, _ = self._anfrage(client.abfrage, coord, suchradius)
@@ -833,10 +875,11 @@ class Crawler:
             if tab is not None and len(tab) > 0:
                 ref = client.skycoord(tab)
                 _, abstand, _ = coord.match_to_catalog_sky(ref)
-                if abstand.to_value(u.arcsec) <= cfg.match_radius_arcsec:
+                if abstand.to_value(u.arcsec) <= verwerf_radius_arcsec:
                     self.db.kandidat_verwerfen(row["id"], f"Treffer in {katalog.upper()}")
-                    log.info("Kandidat %s verworfen (Treffer in %s).",
-                             row["obj_id"], katalog.upper())
+                    log.info("Kandidat %s verworfen (Treffer in %s, %.1f\").",
+                             row["obj_id"], katalog.upper(),
+                             abstand.to_value(u.arcsec))
                     geprueft += 1
                     continue
 
@@ -860,7 +903,7 @@ class Crawler:
             dec_werte = [row["dec"] for row in offen]
             treffer = self._anfrage(
                 tap.matched_recno, ra_werte, dec_werte,
-                self.config.match_radius_arcsec)
+                self.config.simbad_match_radius_arcsec)
         except Exception as e:
             log.info("TAP-Upload-Abgleich nicht verfuegbar (%s) - "
                      "Fallback auf Einzelabfragen.", str(e)[:120])

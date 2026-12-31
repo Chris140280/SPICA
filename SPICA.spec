@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller-Spec fuer SPICA 0.5.3 (Onedir-Build).
+"""PyInstaller-Spec fuer SPICA 0.7.0 (Onedir-Build).
 
 Erzeugt dist/SPICA/ mit:
   SPICA.exe      - GUI (windowed)
@@ -9,11 +9,20 @@ Build:  py -m PyInstaller --noconfirm --clean SPICA.spec
 """
 
 from PyInstaller.utils.hooks import collect_data_files
+import os
 
 datas = [('assets', 'assets')]
 datas += collect_data_files('customtkinter')
 datas += collect_data_files('astroquery')
 datas += collect_data_files('pyvo')
+
+# Tycho-2-Katalog (komprimiert, ~42 MB) ins Bundle aufnehmen.
+# Der Loader sucht in _internal/data/ und neben der EXE.
+_tycho_gz = 'data/tycho2.csv.gz'
+if os.path.exists(_tycho_gz):
+    datas.append((_tycho_gz, 'data'))
+else:
+    print('WARNUNG: data/tycho2.csv.gz nicht gefunden - Tycho-2 nicht im Bundle!')
 
 
 a = Analysis(

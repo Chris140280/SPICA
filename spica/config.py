@@ -44,9 +44,31 @@ class SpicaConfig:
     dec_min_panstarrs: float = -30.0  # PS1 deckt den Himmel suedlich davon nicht ab
     min_detections: int = 2  # Qualitaetsfilter (wird serverseitig angewendet)
     suchradius_faktor: float = 1.05  # Suchradius = Kachelradius * Faktor
+    # objInfoFlag-Bitmaske: Objekte mit einem dieser Bits werden als
+    # Artefakte/Qualitaetsprobleme verworfen. Empirisch ermittelt gegen
+    # Gaia-Match-Rate (DEC 45, 56276 Objekte):
+    #   Bit 12+16 (0x10000|0x1000): 3,6% Match — OFF_CHIP/Near Burn (32% aller Objekte!)
+    #   Bit 17   (0x20000):         3,2% Match — ON_TRAIL (Satellitenspur)
+    #   Bit 23   (0x800000):        9,7% Match — ON_BLEED (Saturierungs-Bleeding)
+    #   Bit 30   (0x40000000):     11,0% Match — NEAR_CLUSTER (Crowding)
+    # 0 = Filter aus. Vorsicht: Bit 19 (18,3%) und andere nicht enthalten —
+    # zu aggressive Filterung wuerde auch echte Objekte verwerfen.
+    objinfoflag_filter_mask: int = 0x40831000
 
     # --- Katalogabgleich ---
-    match_radius_arcsec: float = 3.0  # Standard-Match-Radius gegen Referenzkataloge
+    # 5" statt 3": bei PS1-Astrometrie unter mittleren Bedingungen (Airmass
+    # ~1.1-1.7) liegen echte Objekte bis zu ~4" neben ihrer Gaia-Position.
+    # 3" war zu knapp und erzeugte "luecke:gaia"-Fehlalarme.
+    match_radius_arcsec: float = 5.0  # Standard-Match-Radius (Gaia mit PM-Korrektur, Bonus-Kataloge)
+    # SIMBAD und NED liefern KEINE Eigenbewegungen in der Standardabfrage.
+    # Ihre Koordinaten beziehen sich auf ~J2000, PS1 auf ~2012-2014 (~14 Jahre
+    # Baseline). Sterne mit mu > ~214 mas/yrwandern in der Zeit weiter als der
+    # Standardradius von 3" und wuerden als Scheinkandidaten ("Katalogluecke")
+    # gespeichert. Daher grosszuegigere eigene Radien fuer SIMBAD/NED:
+    # 15" deckt mu bis ~1,1 "/yr ab (nahezu alle Sterne ausser Extremfaellen
+    # wie Barnards Stern mit ~10 "/yr).
+    simbad_match_radius_arcsec: float = 15.0
+    ned_match_radius_arcsec: float = 15.0
     # Likelihood-Ratio-Matching (Sutherland & Saunders 1992) als Alternative
     # zum festen Radius: Ein Match wird ueber die LR akzeptiert statt ueber
     # die Distanz, unter Einbezug des Positionsfehlers und der lokalen
@@ -57,13 +79,20 @@ class SpicaConfig:
     gaia_row_limit: int = 500000  # Gaia ROW_LIMIT (Standard 50 waere viel zu klein)
     nied_radius_faktor: float = 1.0  # NED-Suchradius relativ zum Kachel-Suchradius
 
-    # Katalog-Vollstaendigkeitsgrenzen (approximativ, in PS1-Magnituden als Proxy).
+    # Katalog-Vollstaendigkeitsgrenzen (approximativ, in PS1-r-Magnituden).
     # Ein Objekt, das SCHWÄCHER als die Grenze eines Katalogs ist, zaehlt dessen
     # Fehlen nicht als "Katalogluecke" - so wird die Kandidatenflut eigendaemmt.
+    # Nur Gaia ist eine vollstaendige Durchmusterung und damit als Limit-
+    # Katalog geeignet. SIMBAD (bibliografisch) und NED (extragalaktisch)
+    # sind KEINE vollstaendigen Kataloge und laufen als Bonus-Kataloge
+    # (Treffer verwirft, Fehlen zaehlt nicht) — siehe crawler.py.
+    # Vergleichsmagnitude ist das r-Band (PanstarrsKatalog.referenz_mag),
+    # nicht mehr das Minimum ueber g/r/i (beste_psf_mag war zu hell).
+    # Limit 20 statt 21: kompensiert die r→G-Band-Unschaerfe (Gaia G ist
+    # breiter als PS1 r; bei r=20-21 liegen viele Objekte unter Gaia's
+    # effektiver Nachweisgrenze und wuerden als "luecke" fehlalarmieren).
     katalog_limits: dict = field(default_factory=lambda: {
-        "gaia": 21.0,
-        "simbad": 20.0,
-        "ned": 20.0,
+        "gaia": 20.0,
     })
     kandidaten_max_mag_r: float | None = 22.5  # harte Helligkeitsgrenze (None = aus)
 
@@ -81,6 +110,10 @@ class SpicaConfig:
     # (ConnectTimeout, ~70 s pro Versuch). Deshalb per Default aus;
     # aktivieren, sobald cirada.ca erreichbar ist.
     nutze_vlass: bool = False
+    # NVSS via HEASARC TAP (nvss) verifiziert erreichbar (Live-Test).
+    # 1,4 GHz, DEC > -40° — deckt gesamtes PS1-Footprint ab.
+    # Ersatz fuer VLASS (gleiches Frequenzband).
+    nutze_nvss: bool = True
     # eROSITA via HEASARC TAP (erass1main) verifiziert erreichbar.
     # Achtung: deckt nur die westliche galaktische Hemisphaere ab (DR1).
     nutze_erosita: bool = True
@@ -187,7 +220,11 @@ class SpicaConfig:
     # Noerdliche Polkappe ueberspringen: Kacheln mit dec ueber diesem Wert
     # (viel PS1-Datenmenge, astronomisch wenig ergiebig; None = Filter aus).
     # Die Südpolkappe ist durch den PS1-Fussabdruck (dec > -30) schon abgedeckt.
-    max_dec: float | None = 88.0
+    # 75° gewählt weil PS1 (Haleakala, Breite +20.7°) dort eine Airmass von
+    # ~1.7 erreicht — darueber verschlechtern sich Astrometrie und Photometrie
+    # deutlich (Match-Rate gegen Gaia faellt von 66% auf 42% bei DEC 87.8°),
+    # was Kandidatenflut und Artefakt-Kandidaten ("leere Stellen") erzeugt.
+    max_dec: float | None = 75.0
 
     # --- Eigenbewegungs-Korrektur ---
     # Gaia-Positionen (Epoche 2016.0) werden mit pmra/pmdec auf die mittlere
@@ -232,9 +269,16 @@ class SpicaConfig:
     # --- Lokaler Tycho-2-Katalog (Offline-Vorfilter) ---
     # Helle bekannte Sterne werden lokal (ohne Netz) als Bonus-Referenz
     # abgeglichen; ein Treffer verwirft den Kandidaten sofort.
-    nutze_tycho_lokal: bool = False  # benoetigt lokale Datei (siehe tycho_pfad)
-    tycho_pfad: str = "data/tycho2.csv"  # CSV mit Spalten ra_deg,dec_deg,vmag
-    tycho_download_aktiv: bool = True  # fehlenden Katalog einmalig via Vizier laden
+    # Lokale CSV aus dem Original-Tycho-2-Katalog (tycho2/catalog.dat)
+    # via build/convert_tycho2.py erzeugt. Enthaelt zusaetzlich pmra/pmdec
+    # (mas/yr) fuer spaetere Eigenbewegungs-Korrektur.
+    nutze_tycho_lokal: bool = True
+    tycho_pfad: str = "data/tycho2.csv"  # CSV: ra_deg,dec_deg,vmag,pmra,pmdec
+    tycho_download_aktiv: bool = False  # lokaler Katalog vorhanden, kein Vizier noetig
+    # Tycho-2-Positionen stammen aus ~1991.25 (Hipparcos-Epoche), PS1 aus
+    # ~2014 — 23 Jahre Basislinie. Wie SIMBAD/NED braucht Tycho daher einen
+    # grosszuegigeren Match-Radius (deckt mu bis ~0,65 "/yr ab).
+    tycho_match_radius_arcsec: float = 15.0
 
     # --- Fremdsurvey-Bestaetigung (unabhaengige Kataloge) ---
     # Optionale Gegenpruefung gespeicherter Kandidaten gegen unabhaengige

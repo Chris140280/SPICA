@@ -29,7 +29,9 @@ Artefakt-Filter (helle Nachbarsterne), auch wenn Gaia nicht erreichbar ist.
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
+import gzip
 import logging
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -68,18 +70,72 @@ class TychoKatalog:
             self._lade()
         return self._ra is not None
 
+    def _suchpfade(self) -> list[Path]:
+        """Kandidaten-Pfade fuer tycho2.csv(.gz) in Prioritaetsreihenfolge.
+
+        Deckt ab: Entwicklung (Repo-Root), PyInstaller-Bundle (neben der
+        EXE), Debian-Installation (/opt/spica/data) und Benutzerverzeichnis.
+        """
+        pfade = []
+        config_pfad = Path(self.config.tycho_pfad)
+        pfade.append(config_pfad)
+        # gzip-Variante des Config-Pfads
+        pfade.append(config_pfad.with_suffix(".csv.gz"))
+
+        # PyInstaller: data/ neben der EXE
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).parent
+            pfade.append(exe_dir / "data" / "tycho2.csv.gz")
+            pfade.append(exe_dir / "data" / "tycho2.csv")
+            # PyInstaller onedir: _internal/data/
+            pfade.append(exe_dir / "_internal" / "data" / "tycho2.csv.gz")
+
+        # Quellbaum: <repo>/data/tycho2.csv(.gz)
+        quell_root = Path(__file__).resolve().parent.parent.parent
+        pfade.append(quell_root / "data" / "tycho2.csv.gz")
+        pfade.append(quell_root / "data" / "tycho2.csv")
+
+        # Debian/Linear-Installation
+        pfade.append(Path("/opt/spica/data/tycho2.csv.gz"))
+        pfade.append(Path("/opt/spica/data/tycho2.csv"))
+        pfade.append(Path("/usr/share/spica/tycho2.csv.gz"))
+
+        # Benutzerverzeichnis
+        pfade.append(Path.home() / ".spica" / "tycho2.csv.gz")
+        pfade.append(Path.home() / ".spica" / "tycho2.csv")
+
+        return pfade
+
+    def _finde_katalogdatei(self) -> Path | None:
+        """Erste existierende Katalogdatei aus den Suchpfaden."""
+        for pfad in self._suchpfade():
+            if pfad.exists():
+                log.info("Tycho-2 gefunden: %s", pfad)
+                return pfad
+        return None
+
     def _lade(self):
         self._lade_versucht = True
-        pfad = Path(self.config.tycho_pfad)
-        if not pfad.exists() and self.config.tycho_download_aktiv:
-            log.info("Tycho-2 nicht gefunden - lade einmalig via Vizier nach %s", pfad)
+        pfad = self._finde_katalogdatei()
+        if pfad is None and self.config.tycho_download_aktiv:
+            log.info("Tycho-2 nicht gefunden - lade einmalig via Vizier nach %s",
+                     self.config.tycho_pfad)
             self.download()
-        if not pfad.exists():
-            log.info("Tycho-2 lokal nicht verfuegbar (%s).", pfad)
+            pfad = self._finde_katalogdatei()
+        if pfad is None:
+            log.info("Tycho-2 lokal nicht verfuegbar (Suchpfade: %s).",
+                     ", ".join(str(p) for p in self._suchpfade()[:3]))
             return
         try:
-            daten = np.atleast_1d(np.genfromtxt(
-                pfad, delimiter=",", names=True, dtype=float, encoding="utf-8"))
+            # gzip-Dateien transparent lesen
+            if pfad.suffix == ".gz":
+                with gzip.open(pfad, "rt", encoding="utf-8") as f:
+                    daten = np.atleast_1d(np.genfromtxt(
+                        f, delimiter=",", names=True, dtype=float))
+            else:
+                daten = np.atleast_1d(np.genfromtxt(
+                    pfad, delimiter=",", names=True, dtype=float,
+                    encoding="utf-8"))
             self._ra = np.asarray(daten["ra_deg"], dtype=float)
             self._dec = np.asarray(daten["dec_deg"], dtype=float)
             self._mag = np.asarray(daten["vmag"], dtype=float)

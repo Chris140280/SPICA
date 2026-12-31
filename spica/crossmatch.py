@@ -71,6 +71,7 @@ def analysiere_abgleich(
     *,
     match_modus: str = "radius",
     lr_kontakte: dict | None = None,
+    match_radien: dict[str, float] | None = None,
 ) -> dict:
     """Analysiert den Abgleich und liefert alle Masken.
 
@@ -80,11 +81,16 @@ def analysiere_abgleich(
     best_mag : beste PS1-Helligkeit je Objekt (NaN = unbekannt)
     referenzen_mit_limit : {name: (SkyCoord, limit_mag)}
     bonus_referenzen : {name: SkyCoord}
-    match_radius_arcsec : Match-Radius (Modus "radius")
+    match_radius_arcsec : Standard-Match-Radius (Modus "radius")
     match_modus : "radius" (Default, bisheriges Verhalten) oder "likelihood"
     lr_kontakte : {name: {"sigma_arcsec", "dichte_pro_arcsec2", "schwelle"}}
         LR-Parameter je Katalog; nur im Modus "likelihood" ausgewertet.
         Kataloge ohne Eintrag fallen auf den Radius-Modus zurueck.
+    match_radien : {name: radius_arcsec} — katalogspezifische Match-Radien,
+        die den Standardradius ueberschreiben. Hintergrund: SIMBAD/NED liefern
+        keine Eigenbewegungen; ihre J2000-Koordinaten sind gegenueber PS1
+        (~2014) um mu * 14 Jahre verschoben. Fuer diese Kataloge wird ein
+        grosszuegigerer Radius benoetigt (siehe Config).
 
     Returns
     -------
@@ -102,6 +108,12 @@ def analysiere_abgleich(
     luecke_maske = np.zeros(n, dtype=bool)
     lr_ausgabe: dict[str, np.ndarray] = {}
 
+    def radius_fuer(name: str) -> float:
+        """Katalogspezifischer Radius oder Standardradius."""
+        if match_radien and name in match_radien:
+            return match_radien[name]
+        return match_radius_arcsec
+
     def getroffen_maske(name: str, distanz: np.ndarray) -> np.ndarray:
         """Match-Kriterium je nach Modus (Radius oder Likelihood Ratio)."""
         if (match_modus == "likelihood" and lr_kontakte
@@ -111,7 +123,7 @@ def analysiere_abgleich(
                                  k["dichte_pro_arcsec2"])
             lr_ausgabe[name] = lr
             return lr >= k.get("schwelle", 1.0)
-        return distanz <= match_radius_arcsec
+        return distanz <= radius_fuer(name)
 
     for name, ref in bonus_referenzen.items():
         if ref is None or len(ref) == 0:

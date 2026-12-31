@@ -140,3 +140,27 @@ class ErositaKatalog(TapBonusKatalog):
     tabelle = "erass1main"
     ra_spalte = "ra"
     dec_spalte = "dec"
+
+
+# NVSS: NRAO VLA Sky Survey — 1,4 GHz (20 cm), DEC > -40°.
+# Deckt das gesamte PS1-Footprint ab (DEC > -30°). ~2 Mio. Quellen.
+# Via HEASARC TAP verifiziert erreichbar (Live-Test: 42 Quellen in
+# 0,5°-Kegel bei DEC +45°, 3,5 s). Ersatz fuer VLASS (cirada.ca
+# nicht erreichbar). Gleiches Frequenzband wie VLASS (1,4 GHz).
+NVSS_TAP_URL = "https://heasarc.gsfc.nasa.gov/xamin/vo/tap"
+
+
+class NvssKatalog(TapBonusKatalog):
+    """NVSS (NRAO VLA Sky Survey) - Radio-Katalog via HEASARC TAP.
+
+    1,4 GHz (20 cm), Himmelsabdeckung DEC > -40° — deckt das gesamte
+    PS1-Footprint ab. ~2 Mio. Quellen. Positionsgenauigkeit ~1-2".
+    Fluss-Spalte: flux_20_cm (mJy).
+
+    Ergaenzt/ersetzt VLASS (cirada.ca aus dem Zielnetz nicht
+    erreichbar). Gleicher TAP-Dienst wie eROSITA (HEASARC).
+    """
+    tap_url = NVSS_TAP_URL
+    tabelle = "nvss"
+    ra_spalte = "ra"
+    dec_spalte = "dec"

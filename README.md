@@ -9,15 +9,15 @@ und **NED** abgleicht. Alles, was in keinem erreichbaren Referenzkatalog steht,
 wird als Kandidat in einer lokalen SQLite-Datenbank gespeichert – inklusive
 Vorschaubildern (Cutouts) für die visuelle Prüfung.
 
-## Fertige Pakete (Release 0.6.0)
+## Fertige Pakete (Release 0.7.0)
 
 Fertig installierbare Pakete gibt es auf der [Release-Seite](https://github.com/Chris140280/SPICA/releases/latest):
 
 | Paket | Plattform | Voraussetzungen |
 |---|---|---|
-| `SPICA-Setup-0.6.0.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
-| `spica_0.6.0_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
-| `spica_0.6.0_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
+| `SPICA-Setup-0.7.0.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
+| `spica_0.7.0_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
+| `spica_0.7.0_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
 
 ### Windows
 
@@ -27,9 +27,9 @@ Abhängigkeiten und legt Startmenü-/Desktop-Verknüpfungen an.
 ### Linux (Debian, Ubuntu, Mint, Raspberry Pi OS)
 
 ```bash
-sudo dpkg -i spica_0.6.0_universal_amd64.deb    # x86-64
+sudo dpkg -i spica_0.7.0_universal_amd64.deb    # x86-64
 # bzw. auf dem Raspberry Pi 4/5:
-sudo dpkg -i spica_0.6.0_universal_arm64.deb    # ARM64
+sudo dpkg -i spica_0.7.0_universal_arm64.deb    # ARM64
 
 spica        # grafische Oberfläche
 spica-cli    # Kommandozeile (scan, verify, status, report, ...)
@@ -44,6 +44,29 @@ unter `~/.local/share/spica`. Deinstallation: `sudo dpkg -r spica`.
 ### Aus dem Quellcode
 
 Siehe [Installation aus dem Quellcode](#installation-aus-dem-quellcode).
+
+**Version 0.7.0** – Tycho-2 Offline-Katalog, NVSS-Radioquelle, Kandidatenrate halbiert:
+
+- **Tycho-2 als lokaler Offline-Katalog** (`spica/catalogs/tycho.py`): 2,45 Mio. Sterne
+  (VT bis ~11 mag) liegen komprimiert (~42 MB) im Bundle/Installer; Multi-Pfad-Suche
+  (Config, EXE-Verzeichnis, `_internal/data`, `/opt/spica/data`, `~/.spica`),
+  Gzip-Unterstützung; dient als Helligkeits-Vorfilter und Crossmatch-Referenz
+  (`nutze_tycho_lokal`, `tycho_match_radius_arcsec=15″`, CLI: `tycho`)
+- **NVSS-Radiokatalog** (`spica/catalogs/tap_catalogs.py`): Crossmatch gegen
+  NVSS (1,4 GHz, HEASARC TAP) als weitere Multiwellenlängen-Ausschlussquelle
+  (`nutze_nvss`); DB-Flag wird zusammen mit VLASS geführt
+- **Kandidatenrate deutlich reduziert** (7,5 % → 3,0 % in Testfeldern):
+  `objInfoFlag`-Qualitätsfilter (Maske `0x40831000`), Gaia als einziger
+  Limit-Katalog (SIMBAD/NED nur noch Bonus-Referenzen), Referenzhelligkeit
+  aus r-Band statt Minimum über g/r/i, Match-Radius 5″ (statt 3″),
+  Deklinationsgrenze 75° (statt 88°) gegen High-Airmass-Artefakte an den Polen
+- **Pro-Katalog-Matchradien** (`crossmatch.py`): `match_radien`-Dict erlaubt
+  unterschiedliche Radien pro Referenzkatalog (Gaia 5″, SIMBAD/NED/Tycho 15″)
+- **Robustere Katalog-Einheiten** (`spica/catalogs/common.py`): hourangle-Fallback
+  nur noch für `u.hour` (nicht alle Zeiteinheiten), Warnungs-Deduplizierung pro
+  Spaltenobjekt statt globalem Set (kein Memory-Leak), NaN-Koordinaten-Warnung,
+  klare Fehlermeldung bei nicht-numerischen Spalten
+- **GUI-Fix:** PhotoImage-Garbage-Collection-Bug in der Detailansicht behoben
 
 **Version 0.6.0** – wissenschaftliche Kandidatenprüfung und Follow-up-Planung:
 
@@ -348,7 +371,7 @@ astropy-Hook an `pytest.importorskip`).
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
-Ergebnis: `installer\SPICA-Setup-0.6.0.exe` – installiert das komplette
+Ergebnis: `installer\SPICA-Setup-0.7.0.exe` – installiert das komplette
 Onedir-Paket, legt Startmenü-/Desktop-Verknüpfungen an und zeigt die GPL-Lizenz
 vor der Installation an. Die Datenbank `data\spica.db` wird beim ersten Start
 neben der EXE angelegt.

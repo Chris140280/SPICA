@@ -188,9 +188,16 @@ class PanstarrsKatalog:
         return _query()
 
     @staticmethod
-    def qualitaetsfilter(tabelle: Table, min_detections: int) -> Table:
-        """Restfilter clientseitig (Position/Helligkeit); nDetections laeuft
-        bereits serverseitig."""
+    def qualitaetsfilter(tabelle: Table, min_detections: int,
+                         objinfoflag_mask: int = 0) -> Table:
+        """Restfilter clientseitig (Position/Helligkeit/objInfoFlag);
+        nDetections laeuft bereits serverseitig.
+
+        objinfoflag_mask: Bitmaske fuer objInfoFlag — Objekte mit einem
+        dieser Bits werden verworfen (Artefakte, Qualitaetsprobleme).
+        Siehe Config objinfoflag_filter_mask fuer die empirisch ermittelten
+        Bits und deren Match-Raten gegen Gaia.
+        """
         if tabelle is None or len(tabelle) == 0:
             return tabelle
 
@@ -209,6 +216,11 @@ class PanstarrsKatalog:
                 hat_mag |= np.isfinite(werte) & (werte > 0) & (werte < 90)
         maske &= hat_mag
 
+        # objInfoFlag-Filter: Artefakte und Qualitaetsprobleme verwerfen
+        if objinfoflag_mask and "objInfoFlag" in tabelle.colnames:
+            flags = spalte_als_floats(tabelle["objInfoFlag"]).astype(np.int64)
+            maske &= (flags & objinfoflag_mask) == 0
+
         return tabelle[maske]
 
     @staticmethod
@@ -223,12 +235,38 @@ class PanstarrsKatalog:
         return beste
 
     @staticmethod
+    def referenz_mag(tabelle: Table) -> np.ndarray:
+        """r-Band-PSF-Magnitude fuer Kataloglimit-Vergleiche (NaN wenn fehlend).
+
+        Hintergrund: beste_psf_mag (Minimum ueber g/r/i) ist systematisch
+        zu hell — ein roter Stern mit g=22, r=21, i=19 zaehlt als 19 mag,
+        ist aber in Gaia's G-Band (~ r-Band) mit 21 mag an der Nachweis-
+        grenze. Das fuehrte dazu, dass viel zu viele Objekte als 'hell
+        genug' fuer Kataloglimits einstufst und als 'luecke'-Kandidaten
+        endeten (Kandidatenflut).
+
+        r-Band ist die naeheste Entsprechung zu Gaia's G-Band. Fallback
+        auf g, dann i, wenn r fehlt.
+        """
+        r = PanstarrsKatalog.mag(tabelle, "r", "PSF")
+        gueltig_r = np.isfinite(r) & (r > 0) & (r < 90)
+        if gueltig_r.all():
+            return r
+        g = PanstarrsKatalog.mag(tabelle, "g", "PSF")
+        i = PanstarrsKatalog.mag(tabelle, "i", "PSF")
+        gueltig_g = np.isfinite(g) & (g > 0) & (g < 90)
+        gueltig_i = np.isfinite(i) & (i > 0) & (i < 90)
+        ersatz = np.where(gueltig_g, g, np.nan)
+        ersatz = np.where(~np.isfinite(ersatz) & gueltig_i, i, ersatz)
+        return np.where(gueltig_r, r, ersatz)
+
+    @staticmethod
     def helligkeitsfilter(tabelle: Table, max_mag: float | None) -> Table:
-        """Behält nur Objekte, deren beste PSF-Helligkeit <= max_mag ist."""
+        """Behält nur Objekte, deren r-Band-Helligkeit <= max_mag ist."""
         if max_mag is None or tabelle is None or len(tabelle) == 0:
             return tabelle
-        beste = PanstarrsKatalog.beste_psf_mag(tabelle)
-        return tabelle[np.isfinite(beste) & (beste <= max_mag)]
+        mag = PanstarrsKatalog.referenz_mag(tabelle)
+        return tabelle[np.isfinite(mag) & (mag <= max_mag)]
 
     @staticmethod
     def skycoord(tabelle: Table) -> SkyCoord:

@@ -14,6 +14,12 @@ installer/
 # SPICA-Daten (lokale Datenbank, Cutouts, Reports)
 data/
 
+# Tycho-2 Originalkatalog (528 MB) und konvertierte CSV —
+# werden in die Release-Pakete gepackt, nicht ins Git
+Tycho2/
+tycho2/
+*.csv.gz
+
 # Lokale Dokumente (nur lokal, nicht ins Git)
 docs/
 
