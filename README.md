@@ -16,6 +16,7 @@ Fertig installierbare Pakete gibt es auf der [Release-Seite](https://github.com/
 | Paket | Plattform | Voraussetzungen |
 |---|---|---|
 | `SPICA-Setup-0.8.0.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
+| `SPICA-0.8.0-macos-arm64.dmg` | macOS 13+ (Apple Silicon, M1/M2/M3/M4) | keine – alles enthalten; unsigniert, erster Start per Rechtsklick → „Öffnen“ |
 | `spica_0.8.0_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
 | `spica_0.8.0_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
 
@@ -40,6 +41,20 @@ mitgelieferten Wheelhouse: Die Postinstall-Routine erkennt das System-Python,
 baut ein venv unter `/opt/spica/venv` und legt die Starter `spica` und
 `spica-cli` sowie einen Desktop-Eintrag an. Benutzerdaten liegen XDG-konform
 unter `~/.local/share/spica`. Deinstallation: `sudo dpkg -r spica`.
+
+### macOS (Apple Silicon)
+
+```bash
+# DMG herunterladen und öffnen, dann SPICA.app in den Programme-Ordner ziehen
+open SPICA-0.8.0-macos-arm64.dmg
+```
+
+Das DMG enthält `SPICA.app` (grafische Oberfläche, inkl. aller Abhängigkeiten
+und des Tycho-2-Katalogs) sowie `SPICA-CLI/` (Kommandozeile, Aufruf über das
+Terminal: `SPICA-CLI/SPICA-CLI status`). Die App ist **nicht code-signiert**:
+Beim ersten Start meldet Gatekeeper eine Warnung — dann im Finder
+**Rechtsklick → „Öffnen“** wählen und bestätigen. Benutzerdaten liegen
+XDG-konform unter `~/.local/share/spica` (wie unter Linux).
 
 ### Aus dem Quellcode
 
@@ -478,7 +493,9 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 ```
 run_spica.py            Einstiegspunkt (CLI: scan / verify / skybot / aktivitaet / tycho / cutouts / var / report / status / fremdsurveys / followup / mlrank / fdr / validierung / gui)
 spica_gui.py            GUI-Einstiegspunkt
-SPICA.spec              PyInstaller-Onedir-Build (GUI + CLI, Versionsinfo)
+SPICA.spec              PyInstaller-Onedir-Build (GUI + CLI, Versionsinfo, Windows)
+SPICA-macOS.spec        PyInstaller-Build fuer macOS (SPICA.app + CLI, Apple Silicon)
+.github/workflows/      CI: macos-build.yml baut das macOS-DMG auf einem arm64-Runner
 version_info.txt        Versionsressource fuer die EXE
 installer.iss           Inno-Setup-Skript (Windows-Installer)
 conftest.py             pytest-Konfiguration (Projekt-Root)

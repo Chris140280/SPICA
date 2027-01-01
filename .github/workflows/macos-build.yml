@@ -1,0 +1,90 @@
+name: macOS Build (Apple Silicon)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release-Tag, an den das DMG angehaengt wird'
+        required: true
+        default: 'v0.8.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # macos-14 ist ein Apple-Silicon-(arm64-)Runner
+    runs-on: macos-14
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Sicherstellen, dass der Runner arm64 ist
+        run: |
+          arch=$(uname -m)
+          echo "Runner-Architektur: $arch"
+          if [ "$arch" != "arm64" ]; then
+            echo "FEHLER: Dieser Workflow benoetigt einen arm64-Runner!"
+            exit 1
+          fi
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Abhaengigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Tycho-2-Katalog aus dem Release laden
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p data
+          gh release download ${{ inputs.tag }} \
+            --pattern 'tycho2.csv.gz' --output data/ --clobber
+          ls -la data/
+
+      - name: macOS-Icon (.icns) aus den PNG-Assets erzeugen
+        continue-on-error: true
+        run: |
+          set -e
+          mkdir -p /tmp/spica.iconset
+          sips -z 16 16 assets/spica_icon_32.png --out /tmp/spica.iconset/icon_16x16.png
+          cp assets/spica_icon_32.png   /tmp/spica.iconset/icon_16x16@2x.png
+          cp assets/spica_icon_32.png   /tmp/spica.iconset/icon_32x32.png
+          cp assets/spica_icon_64.png   /tmp/spica.iconset/icon_32x32@2x.png
+          cp assets/spica_icon_128.png  /tmp/spica.iconset/icon_128x128.png
+          cp assets/spica_icon_256.png  /tmp/spica.iconset/icon_128x128@2x.png
+          cp assets/spica_icon_256.png  /tmp/spica.iconset/icon_256x256.png
+          cp assets/spica_icon_512.png  /tmp/spica.iconset/icon_256x256@2x.png
+          cp assets/spica_icon_512.png  /tmp/spica.iconset/icon_512x512.png
+          cp assets/spica_icon_1024.png /tmp/spica.iconset/icon_512x512@2x.png
+          iconutil -c icns /tmp/spica.iconset -o assets/spica_icon.icns
+          ls -la assets/spica_icon.icns
+
+      - name: PyInstaller-Build (GUI .app + CLI)
+        run: python -m PyInstaller --noconfirm --clean SPICA-macOS.spec
+
+      - name: DMG erzeugen
+        run: |
+          set -e
+          VERSION=$(python -c "import re;print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('spica/__init__.py').read()).group(1))")
+          echo "Version: $VERSION"
+          mkdir -p installer/dmg-src
+          cp -R dist/SPICA.app installer/dmg-src/
+          cp -R dist/SPICA-CLI installer/dmg-src/
+          hdiutil create -volname "SPICA $VERSION" \
+            -srcfolder installer/dmg-src -ov -format UDZO \
+            "installer/SPICA-${VERSION}-macos-arm64.dmg"
+          ls -la installer/
+
+      - name: DMG an das Release haengen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(python -c "import re;print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('spica/__init__.py').read()).group(1))")
+          gh release upload ${{ inputs.tag }} \
+            "installer/SPICA-${VERSION}-macos-arm64.dmg" --clobber
