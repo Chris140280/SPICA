@@ -54,7 +54,9 @@ def test_polkappen_filter_erkennt_polregion():
 def test_config_polkappen_filter_standardmaessig_aktiv():
     cfg = SpicaConfig()
     assert cfg.max_dec is not None
-    assert cfg.max_dec == 88.0
+    # Default 75.0 (siehe config.py: PS1-Datenqualitaet verschlechtert sich
+    # ueber 75° deutlich, Match-Rate gegen Gaia faellt von 66% auf 42%)
+    assert cfg.max_dec == 75.0
 
 
 # --- Eigenbewegung -----------------------------------------------------------

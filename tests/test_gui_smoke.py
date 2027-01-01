@@ -87,6 +87,8 @@ def _zustand_reset(app):
     app.ausgewaehlter_kandidat = None
     app.baum.delete(*app.baum.get_children())
     app._kandidaten_map = {}
+    if app._helles_theme:
+        app._theme_umschalten()  # Theme-Zustand zuruecksetzen
     app._zeige("dashboard")
     yield
 
@@ -201,6 +203,43 @@ def test_shortcut_methoden_laufen(app):
     app._shortcut_verwerfen()             # Entf ohne Auswahl
 
 
+def test_scandatum_spalte(app):
+    """Die Kandidatenliste enthaelt eine Scandatum-Spalte (erste_sichtung)."""
+    _kandidat_einfuegen(app)
+    app.db.conn.execute(
+        "UPDATE kandidaten SET erste_sichtung = '2026-12-24 18:30:00'")
+    app.db.conn.commit()
+    app._zeige("kandidaten")
+    assert "scandatum" in app.baum["columns"]
+    iid = app.baum.get_children()[0]
+    werte = app.baum.item(iid, "values")
+    assert "2026-12-24" in werte
+    # Sortierung nach Scandatum laeuft ueber erste_sichtung
+    app._sortiere_nach("scandatum")
+    assert app._sort_spalte == "scandatum"
+
+
+def test_theme_umschalten(app):
+    """Der Theme-Button schaltet hell/dunkel um und faerbt nach."""
+    import customtkinter as ctk
+
+    vorher = app._helles_theme
+    app._theme_umschalten()
+    assert app._helles_theme != vorher
+    erwartet = "light" if app._helles_theme else "dark"
+    assert ctk.get_appearance_mode().lower() == erwartet
+    assert app.btn_theme.cget("text") == app._theme_button_text()
+    # Wahl wird im Fensterzustand gespeichert
+    daten = gui.lade_fensterzustand(app.config)
+    assert daten.get("helles_theme") == app._helles_theme
+    # Handbuch-Text wurde mitgefaerbt
+    bg = app.frame_hilfe.hilfe_text.cget("bg")
+    assert bg == ("#ffffff" if app._helles_theme else "#2b2b2b")
+    # zurueckschalten (Ausgangszustand fuer Folge-Tests)
+    app._theme_umschalten()
+    assert app._helles_theme == vorher
+
+
 def test_fensterzustand_roundtrip(app):
     gui.speichere_fensterzustand(app.config, {
         "geometrie": "1280x800+1+1", "tab": "scan"})
@@ -274,7 +313,7 @@ def test_flowframe_umbruch(app):
 
 
 def test_adaptives_layout(app):
-    """Die drei adaptiven Elemente reagieren auf Groessenaenderungen."""
+    """Die adaptiven Elemente reagieren auf Groessenaenderungen."""
     from types import SimpleNamespace
 
     # 1. Treeview-Spalten skalieren proportional mit der Widget-Breite
@@ -282,11 +321,14 @@ def test_adaptives_layout(app):
     app.update_idletasks()
     original = app._spalten_original_breiten
     app._baum_letzte_breite = None
+    # Debouncing: erst _baum_spalten_anpassen (plant), dann _baum_spalten_anwenden (wendet an)
     app._baum_spalten_anpassen(SimpleNamespace(width=1600))
+    app._baum_spalten_anwenden()
     summe_neu = sum(app.baum.column(n, "width") for n in original)
     assert summe_neu > sum(original.values())
     # und wieder zurueck auf schmal
     app._baum_spalten_anpassen(SimpleNamespace(width=800))
+    app._baum_spalten_anwenden()
     summe_schmal = sum(app.baum.column(n, "width") for n in original)
     assert summe_schmal < summe_neu
 
@@ -294,19 +336,6 @@ def test_adaptives_layout(app):
     app._detail_wrapper_anpassen(SimpleNamespace(width=600))
     assert app.var_ergebnis.cget("wraplength") == 572
     assert app.tns_ergebnis.cget("wraplength") == 572
-
-    # 3. Scanmap rendert adaptiv und behaelt das 2:1-Seitenverhaeltnis:
-    #    Label 1000x300 ist hoehenlimitiert -> Bild 600x300
-    app._scanmap_render_breite = gui.SCANMAP_BREITE
-    app._scanmap_render_hoehe = gui.SCANMAP_HOEHE
-    app._scanmap_label_resize(SimpleNamespace(width=1000, height=300))
-    assert app._scanmap_render_breite == 600
-    assert app._scanmap_render_hoehe == 300
-    app._scanmap_groesse_uebernehmen()
-    app._zeige("dashboard")
-    app._scanmap_frame_zeichnen()
-    assert app._scanmap_ref.width() == 600
-    assert app._scanmap_ref.height() == 300
 
 
 def test_kein_configure_sturm_auf_kandidaten_tab(app):

@@ -192,13 +192,38 @@ class SpicaConfig:
 
     # --- Stellarer Lokkus fuer Farb-Signifikanz (Mahalanobis) ---
     # Zentrum und Kovarianz des stellaren Lokkus in der (g-r, r-i)-Ebene.
-    # Die Defaults sind grobe Main-Sequence-Approximationen und koennen an
-    # eigene Stichproben angepasst werden.
+    # Die Defaults sind grobe Main-Sequence-Approximationen und dienen als
+    # Fallback, wenn fuer eine Kachel keine datengeschaetzte Schaetzung
+    # vorliegt (siehe locus_schaetzung_aktiv).
     farbe_locus_gr: float = 0.45
     farbe_locus_ri: float = 0.15
     farbe_locus_kov_gr_gr: float = 0.09   # (0.3 mag)^2
     farbe_locus_kov_ri_ri: float = 0.04   # (0.2 mag)^2
     farbe_locus_kov_gr_ri: float = 0.02
+
+    # --- Datengeschaetzter stellarer Lokkus pro Kachel ---
+    # Der Lokkus wird aus den PS1-Punktquellen der Kachel selbst robust
+    # Schaetzt (Median + sigma-geclipptes Kovarianz) und in der DB gecacht
+    # (Tabelle kachel_locus). Bei zu wenigen geeigneten Sternen (< min_sterne)
+    # oder deaktivierter Schaetzung gilt der Config-Fallback oben.
+    locus_schaetzung_aktiv: bool = True
+    locus_min_sterne: int = 50      # min. Punktquellen fuer eine Schaetzung
+    locus_mag_min: float = 14.0     # Helligkeitsfenster der Lokkus-Sterne (r)
+    locus_mag_max: float = 20.0     # (schwache Sterne haben rauschempfindliche Farben)
+
+    # --- Multiple-Testing-Korrektur (FDR nach Benjamini & Hochberg 1995) ---
+    # Die p-Werte der Farb- und Variabilitaets-Tests werden ueber die Familie
+    # aller aktiven Kandidaten mit berechenbarem p-Wert in der Datenbank
+    # korrigiert (q-Werte, Spalten farb_q/var_q). q >= fdr_alpha gilt nach
+    # der Korrektur als nicht mehr signifikant und wird im Evidenz-Score
+    # entsprechend abgewertet. Aktivierbar/Deaktivierbar ueber fdr_aktiv.
+    fdr_aktiv: bool = True
+    fdr_alpha: float = 0.05   # Signifikanzniveau fuer die q-Werte
+
+    # --- Validierung gegen den annotierten Referenzdatensatz ---
+    # Score-Schwelle, ab der ein Kandidat in der Validierung als "positiv"
+    # vorhergesagt gilt (siehe spica/validierung.py).
+    validierung_score_schwelle: float = 50.0
 
     # --- Netzwerk / Resilienz ---
     pause_sekunden: float = 3.0  # Hoefliche Pause zwischen Kacheln (seriell)
@@ -325,6 +350,13 @@ class SpicaConfig:
     backup_ordner: str = "data/backups"
     backup_bei_start: bool = True  # automatisches Backup beim GUI-Start
     backup_max_anzahl: int = 10  # maximale Anzahl aufbewahrter Backups
+
+    # --- GUI ---
+    # Helles Farbschema statt des standardmaessigen dunklen Themes.
+    # Schrift- und Hintergrundfarben passen sich automatisch an (siehe
+    # spica/theme.py); zur Laufzeit umschaltbar ueber den Theme-Button
+    # in der Sidebar (wahl wird im Fensterzustand gespeichert).
+    helles_theme: bool = False
 
     # --- Follow-up-Beobachtungsplanung ---
     # Sichtbarkeitsfenster fuer Folgebeobachtungen der priorisierten

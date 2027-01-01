@@ -9,15 +9,15 @@ und **NED** abgleicht. Alles, was in keinem erreichbaren Referenzkatalog steht,
 wird als Kandidat in einer lokalen SQLite-Datenbank gespeichert – inklusive
 Vorschaubildern (Cutouts) für die visuelle Prüfung.
 
-## Fertige Pakete (Release 0.7.0)
+## Fertige Pakete (Release 0.8.0)
 
 Fertig installierbare Pakete gibt es auf der [Release-Seite](https://github.com/Chris140280/SPICA/releases/latest):
 
 | Paket | Plattform | Voraussetzungen |
 |---|---|---|
-| `SPICA-Setup-0.7.0.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
-| `spica_0.7.0_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
-| `spica_0.7.0_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
+| `SPICA-Setup-0.8.0.exe` | Windows 10/11 (x86-64) | keine – alles enthalten |
+| `spica_0.8.0_universal_amd64.deb` | Linux x86-64: Ubuntu 22.04/24.04/26.04, Mint 21/22/23, Debian 12/13 | Python 3.10–3.14, `python3-venv`, `python3-tk` |
+| `spica_0.8.0_universal_arm64.deb` | Linux ARM64: Raspberry Pi 4/5 (Pi OS Bookworm/Trixie), Ubuntu ARM | Python 3.11–3.13, `python3-venv`, `python3-tk` |
 
 ### Windows
 
@@ -27,9 +27,9 @@ Abhängigkeiten und legt Startmenü-/Desktop-Verknüpfungen an.
 ### Linux (Debian, Ubuntu, Mint, Raspberry Pi OS)
 
 ```bash
-sudo dpkg -i spica_0.7.0_universal_amd64.deb    # x86-64
+sudo dpkg -i spica_0.8.0_universal_amd64.deb    # x86-64
 # bzw. auf dem Raspberry Pi 4/5:
-sudo dpkg -i spica_0.7.0_universal_arm64.deb    # ARM64
+sudo dpkg -i spica_0.8.0_universal_arm64.deb    # ARM64
 
 spica        # grafische Oberfläche
 spica-cli    # Kommandozeile (scan, verify, status, report, ...)
@@ -44,6 +44,41 @@ unter `~/.local/share/spica`. Deinstallation: `sudo dpkg -r spica`.
 ### Aus dem Quellcode
 
 Siehe [Installation aus dem Quellcode](#installation-aus-dem-quellcode).
+
+**Version 0.8.0** – wissenschaftliche Absicherung, helles Theme, aufgeräumte GUI:
+
+- **Multiple-Testing-Korrektur (FDR)** (`spica/fdr.py`): Die p-Werte der Farb- und
+  Variabilitäts-Tests werden nach Benjamini-Hochberg auf q-Werte korrigiert
+  (False Discovery Rate) — automatisch nach jedem Scan über alle aktiven
+  Kandidaten, manuell via CLI `fdr`. q ≥ `fdr_alpha` (0,05) gilt als nicht mehr
+  signifikant und wird im Evidenz-Score (jetzt v1.2) mit Begründung abgewertet;
+  neue DB-Spalten `farb_p`/`farb_q`, `var_p`/`var_q`, neue Export-Spalten
+- **Datengeschätzter stellarer Lokkus** (`spica/locus.py`): Zentrum und Kovarianz
+  der stellaren Hauptsequenz in (g−r, r−i) werden pro HEALPix-Kachel aus den
+  PS1-Punktquellen robust geschätzt (Median + Sigma-Clipping) und in der DB
+  gecacht (Tabelle `kachel_locus`); Fallback auf die Config-Werte bei zu wenigen
+  Sternen (`locus_min_sterne`, Standard 50). Die Mahalanobis-Distanz zum
+  Kachel-Lokkus wird pro Kandidat gespeichert (`farb_d`)
+- **Validierung gegen den Referenzdatensatz** (`spica/validierung.py`): CLI
+  `validierung` rechnet den Evidenz-Score gegen die menschlich bewerteten
+  Kandidaten („interessant“/„verworfen“): Sensitivität, Spezifität, Precision,
+  F1 und ROC-AUC; `--csv` exportiert den Referenzdatensatz mit Scores für
+  externe Labels
+- **Optionales helles Theme** (`spica/theme.py`): Umschaltbar über einen Button
+  in der Sidebar (Wahl wird gespeichert) oder `helles_theme` in der Config.
+  Schrift- und Hintergrundfarben passen sich automatisch an — inklusive
+  WCAG-Kontrastberechnung für Schrift auf farbigen Hintergründen, Treeview,
+  Handbuch-Text und allen matplotlib-Plots (Lichtkurve, Spektrum, Farb-Diagramm)
+- **Scan-Animation entfernt**: Das Dashboard zeigt das Live-Log jetzt über die
+  volle Breite; `spica/scanmap.py` und das Config-Flag `scanmap_aktiv` entfallen
+- **Scandatum-Spalte** in der Kandidatenliste (Datum der ersten Sichtung,
+  sortierbar)
+- **Log-Filter im Scan-Tab** (alle/Fehler/Warnungen/Kandidaten) und
+  Zwei-Schritt-Update-Dialog (Download → Setup starten) aus der
+  Wartung zwischen 0.7.0 und 0.8.0
+- **Handbuch auf 14 Kapitel erweitert** (neues Kapitel „Wissenschaftliche
+  Prüfung“), zahlreiche GUI-Bugfixes (Race Conditions in Queue-Handlern,
+  Escape-Dialogverhalten, Config-Editor-Validierung)
 
 **Version 0.7.0** – Tycho-2 Offline-Katalog, NVSS-Radioquelle, Kandidatenrate halbiert:
 
@@ -246,14 +281,15 @@ py spica_gui.py          # oder: py run_spica.py gui
 # Unter Linux (Debian-Paket): spica
 ```
 
-Die GUI (customtkinter, Dark Mode) bietet vier Bereiche:
+Die GUI (customtkinter, hell/dunkel umschaltbar) bietet vier Bereiche:
 
 - **Dashboard** – Datenbank-Statistik, Report-Erzeugung, SIMBAD-Nachprüfung,
   Update-Check, Backup/Restore, **Live-Log** aller Aufgaben
 - **Scan** – Crawler mit Start-Kachel/Anzahl/nside/**Worker-Zahl** starten und
   stoppen, Live-Log (zusätzlich rotierende Logdatei `data/spica.log`)
 - **Kandidaten** – filterbare Liste (nur ausgedehnte, nur variable, max. Mag,
-  Review-Status, Limit) mit Detailansicht, **Review-Workflow** (Status
+  Review-Status, Limit) mit sortierbarer **Scandatum-Spalte** (erste Sichtung),
+  Detailansicht, **Review-Workflow** (Status
   offen/interessant/verworfen, Notizfeld, Batch-Aktionen, **Protokoll-Dialog**
   mit Checkliste und Audit-Trail), **Evidenz-Spalte** mit Sortierung,
   **Variabilitäts-Prüfung** mit Signifikanztests
@@ -310,6 +346,13 @@ py run_spica.py mlrank --limit 500
 
 # HTML- und CSV-Report der Kandidaten erzeugen
 py run_spica.py report
+
+# FDR-Korrektur (Benjamini-Hochberg q-Werte) ueber alle aktiven Kandidaten
+py run_spica.py fdr
+
+# Evidenz-Score gegen den Review-Referenzdatensatz validieren
+py run_spica.py validierung
+py run_spica.py validierung --csv referenz_mit_scores.csv
 ```
 
 Optionen: `--nside`, `--datenbank <pfad>`, `--verbose`.
@@ -371,7 +414,7 @@ astropy-Hook an `pytest.importorskip`).
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
-Ergebnis: `installer\SPICA-Setup-0.7.0.exe` – installiert das komplette
+Ergebnis: `installer\SPICA-Setup-0.8.0.exe` – installiert das komplette
 Onedir-Paket, legt Startmenü-/Desktop-Verknüpfungen an und zeigt die GPL-Lizenz
 vor der Installation an. Die Datenbank `data\spica.db` wird beim ersten Start
 neben der EXE angelegt.
@@ -385,8 +428,8 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `nside` | 64 | HEALPix-Auflösung (12·nside² Kacheln) |
 | `min_detections` | 2 | Qualitätsfilter Pan-STARRS (serverseitig) |
 | `kandidaten_max_mag_r` | 22.5 | Helligkeitsgrenze für Kandidaten (`None` = unbegrenzt) |
-| `match_radius_arcsec` | 3.0 | Match-Radius gegen Referenzkataloge |
-| `katalog_limits` | gaia 21 / simbad 20 / ned 20 | Vollständigkeitsgrenzen: fehlende Treffer darunter zählen nicht als Lücke |
+| `match_radius_arcsec` | 5.0 | Match-Radius gegen Referenzkataloge |
+| `katalog_limits` | gaia 20 | Vollständigkeitsgrenze: fehlende Gaia-Treffer darüber zählen nicht als Lücke (SIMBAD/NED sind Bonus-Kataloge) |
 | `nutze_allwise` / `nutze_twomass` / `nutze_sdss` | True | Bonus-Kataloge: Treffer verwirft Kandidaten sofort |
 | `nutze_catwise` / `nutze_vlass` | False | CatWISE2020 / VLASS: per Default aus (Endpunkte im Test zu langsam/nicht erreichbar), aktivierbar |
 | `nutze_erosita` | True | eROSITA DR1 via HEASARC-TAP (nur westliche galaktische Hemisphäre) |
@@ -401,13 +444,14 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `fehler_backoff_schwelle` / `fehler_backoff_basis_sekunden` | 3 / 3600 | Kacheln ab so vielen Fehlschlägen pausieren; Wartezeit verdoppelt sich pro Fehler (max. 7 Tage) |
 | `parallele_katalog_abfragen` | True | Referenzkataloge einer Kachel parallel abfragen |
 | `min_galactic_lat` | None | Kacheln mit \|b\| darunter überspringen (Milchstraße; None = aus) |
-| `max_dec` | 88.0 | Nördliche Polkappe überspringen (dec darüber; None = aus) |
+| `max_dec` | 75.0 | Nördliche Polkappe überspringen (dec darüber; None = aus) |
 | `eigenbewegung_korrektur` / `ps1_referenz_epoche` | True / 2014.0 | Gaia-Positionen mit pmra/pmdec auf die PS1-Epoche zurückrechnen (gegen Scheinkandidaten durch schnelle Wanderer) |
 | `heller_nachbar_aktiv` / `heller_nachbar_max_mag` / `heller_nachbar_radius_arcsec` | True / 10.0 / 45.0 | Artefakt-Flag „artefakt:heller_nachbar“ bei sehr hellen Nachbarsternen (Spikes/Ghosts) |
 | `gaia_tap_kegelsuche_aktiv` | True | Gaia-Abfrage spaltenreduziert via TAP (async); Fallback: astroquery |
 | `nutze_gaia_tap_upload` | False | PS1-Positionen per TAP-Upload joinen (anonyme Nutzer: 60-s-Limit, daher aus) |
 | `nutze_skybot` / `skybot_radius_arcsec` / `skybot_max_epochen` | True / 10.0 / 8 | SkyBoT-Nachprüfung der Kandidaten zu den PS1-Epochen (Beobachter F51) |
-| `nutze_tycho_lokal` / `tycho_pfad` | False / data/tycho2.csv | Lokaler Tycho-2-Katalog als Offline-Bonus-Referenz |
+| `nutze_tycho_lokal` / `tycho_pfad` | True / data/tycho2.csv | Lokaler Tycho-2-Katalog als Offline-Bonus-Referenz |
+| `nutze_nvss` | True | NVSS-Radioquellen (1,4 GHz) als Bonus-Katalog |
 | `nutze_alertstreams` / `alerce_aktiv` / `fink_aktiv` | False / True / True | ZTF Alert-Stream-Check (ALeRCE/Fink), experimentell |
 | `max_cutouts_pro_lauf` | 0 | Cutouts pro Kachel während des Scans (0 = aus; Bilder auf Abruf via `cutouts`) |
 | `pause_sekunden` | 3.0 | Pause zwischen Kacheln (Server schonen) |
@@ -424,17 +468,21 @@ Zentrale Einstellungen in `spica/config.py` (u. a.):
 | `observatorium_name` / `observatorium_lat` / `observatorium_lon` / `observatorium_hoehe` | Wendelstein / 47.7153 / 12.0122 / 1838 | Beobachtungsort für die Follow-up-Sichtfenster |
 | `followup_limit` / `followup_min_alt_grad` | 50 / 30.0 | Max. Kandidaten im Follow-up-Paket; min. Horizontaltonhöhe |
 | `nutze_ml_ranking` / `ml_min_stichprobe` / `ml_contamination` | False / 20 / 0.05 | Optionales IsolationForest-Ranking (benötigt scikit-learn) |
+| `fdr_aktiv` / `fdr_alpha` | True / 0.05 | Benjamini-Hochberg-Korrektur der p-Werte auf q-Werte nach jedem Scan; q ≥ alpha gilt als nicht mehr signifikant |
+| `locus_schaetzung_aktiv` / `locus_min_sterne` | True / 50 | Datengeschätzter stellarer Lokkus pro HEALPix-Kachel (Median + Sigma-Clipping); Fallback auf Config-Farbfenster |
+| `validierung_score_schwelle` | 50.0 | Score-Schwelle für die Validierung gegen den Review-Referenzdatensatz |
+| `helles_theme` | False | Helles Farbschema der GUI (auch per Button in der Sidebar umschaltbar) |
 
 ## Projektstruktur
 
 ```
-run_spica.py            Einstiegspunkt (CLI: scan / verify / skybot / aktivitaet / tycho / cutouts / var / report / status / fremdsurveys / followup / mlrank / gui)
+run_spica.py            Einstiegspunkt (CLI: scan / verify / skybot / aktivitaet / tycho / cutouts / var / report / status / fremdsurveys / followup / mlrank / fdr / validierung / gui)
 spica_gui.py            GUI-Einstiegspunkt
 SPICA.spec              PyInstaller-Onedir-Build (GUI + CLI, Versionsinfo)
 version_info.txt        Versionsressource fuer die EXE
 installer.iss           Inno-Setup-Skript (Windows-Installer)
 conftest.py             pytest-Konfiguration (Projekt-Root)
-tests/                  pytest-Testsuite (315 Tests, ohne Netz-Zugriff)
+tests/                  pytest-Testsuite (355 Tests, ohne Netz-Zugriff)
 spica/
   config.py             Zentrale Konfiguration
   db.py                 SQLite-Schicht (WAL, Migration, Review, Statistik)
@@ -448,13 +496,16 @@ spica/
   alertstreams.py       ZTF Alert-Stream-Broker (ALeRCE/Fink)
   cutouts.py            PS1-Cutout-Download
   report.py             HTML/CSV-Reports
-  exporter.py           Kandidaten-Export als CSV/HTML/XML (41 Spalten)
+  exporter.py           Kandidaten-Export als CSV/HTML/XML (46 Spalten)
   onlineinfo.py         SIMBAD/NED/Gaia-Einzelabfrage + Browser-Links
   tns.py                Transient-Name-Server-Check
   aladin.py             Aladin-Lite-Online-URL (verifizierte Parameter)
   update.py             Update-Check via GitHub-Releases
   backup.py             DB-Backup/Rotate/Restore
   evidenz.py            Transparenter, versionierter Evidenz-Score pro Kandidat
+  fdr.py                Benjamini-Hochberg-FDR-Korrektur (q-Werte) der Signifikanztests
+  locus.py              Datengeschaetzter stellarer Lokkus pro HEALPix-Kachel
+  validierung.py        Validierung des Evidenz-Scores gegen den Referenzdatensatz
   signifikanz.py        Signifikanztests (Chi², Stetson-J, Mahalanobis)
   review.py             Review-Protokoll: Checkliste, Audit-Trail, Cohen's Kappa
   followup.py           Follow-up-Pakete: Sichtfenster, Finding Charts, CSV+HTML
@@ -464,8 +515,8 @@ spica/
   gui_common.py         GUI-Grundlagen (Farben, Konstanten, Helfer)
   gui_frames.py         Wiederverwendbare GUI-Bausteine (FlowFrame, Hilfe, Info)
   gui_schutz.py         Schutz-Patches fuer customtkinter (Scrollbar-Rekursion)
-  hilfe.py              Handbuch-Inhalte (13 Kapitel)
-  scanmap.py            Himmelskarten-Rendering fuer das Dashboard
+  hilfe.py              Handbuch-Inhalte (14 Kapitel)
+  theme.py              Farb-Theme (hell/dunkel) mit WCAG-Kontrastberechnung
   catalogs/
     panstarrs.py        PS1 via MAST (Mean + Detection-Tabellen)
     simbad.py           SIMBAD mit Mirror-Failover
@@ -538,9 +589,9 @@ data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
   akzeptiert nur `dr1`/`dr2` (422 enum error), DR2 ist das neueste
   Release.
 - **Hilfe-Bereich mit Handbuch:** Eigener Reiter „Hilfe“ in der Sidebar
-  mit 13 Kapiteln (Einführung, Erste Schritte, Dashboard, Scan,
+  mit 14 Kapiteln (Einführung, Erste Schritte, Dashboard, Scan,
   Kandidaten, Katalogabgleich, Online-Info, Variabilität, Export,
-  Backup, Updates, Konfiguration, Fehlerbehebung). Links die
+  Backup, Updates, Konfiguration, Fehlerbehebung, Wissenschaftliche Prüfung). Links die
   Kapitelliste, rechts der formatierte Handbuch-Text (Titel,
   Abschnittsüberschriften, Aufzählungen); das zuletzt gelesene Kapitel
   bleibt beim Tab-Wechsel erhalten. Die Inhalte liegen GUI-unabhängig
@@ -564,13 +615,3 @@ data/                   Laufzeitdaten (DB, Cutouts, Reports, Log) - nicht im Git
   UAC-Bestätigung) und startet SPICA danach ohne Admin-Rechte neu.
   Abschaltbar über `update_auto_install_aktiv`; im Dev-Betrieb
   (nicht gefroren) erscheint weiterhin nur der Browser-Link.
-- **Scan-Animation im Dashboard:** Rechts neben dem Live-Log (jetzt
-  halbe Breite, links verankert) zeigt eine Himmelskarte (equirektangular,
-  RA 0–360°, DEC +90..−90°) den Status aller HEALPix-Kacheln: grün =
-  fertig, rot = Fehler, grau = übersprungen/außerhalb, orange = Kacheln
-  mit aktiven Kandidaten, dunkel = noch offen. Die PS1-Fußabdruck-Grenze
-  (DEC > −30°) und ein RA/Dec-Gitter (alle 30°) sind von Anfang an
-  sichtbar; Kandidaten-Kacheln tragen **pulsierende orange Marker**,
-  die auch im Leerlauf laufen. Während ein Scan läuft, zieht zusätzlich
-  ein Radar-Sweep über die Karte; die Status werden alle 2 s aus der DB
-  nachgeladen (Rendering in `spica/scanmap.py`, ohne GUI testbar).

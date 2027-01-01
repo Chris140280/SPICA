@@ -30,6 +30,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from . import __version__
+from . import theme
 from .gui_common import ASSETS, ERSTELLER, FARBE_GRAU, FARBE_NAV_AKTIV, FARBE_NAV_INAKTIV
 from .hilfe import KAPITEL, kapitel_finden
 
@@ -116,9 +117,7 @@ class HilfeFrame(ctk.CTkFrame):
         text_frame.grid_columnconfigure(0, weight=1)
         self.hilfe_text = tk.Text(
             text_frame, wrap="word", relief="flat", highlightthickness=0,
-            bg="#2b2b2b", fg="#dce4ee", insertbackground="#dce4ee",
-            selectbackground="#1f6aa5", padx=14, pady=12,
-            font=("Segoe UI", 13))
+            padx=14, pady=12, font=("Segoe UI", 13))
         self.hilfe_text.grid(row=0, column=0, sticky="nsew")
         scrollbar = ctk.CTkScrollbar(text_frame, command=self.hilfe_text.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
@@ -127,10 +126,16 @@ class HilfeFrame(ctk.CTkFrame):
             "titel", font=("Segoe UI", 17, "bold"), spacing1=2, spacing3=12)
         self.hilfe_text.tag_config(
             "ueberschrift", font=("Segoe UI", 14, "bold"),
-            foreground="#8ab4f8", spacing1=12, spacing3=4)
+            spacing1=12, spacing3=4)
+        self.stil_anwenden()
         self.hilfe_text.configure(state="disabled")
 
         self.aktuelles_kapitel: str | None = None
+
+    def stil_anwenden(self, hell: bool | None = None):
+        """Faerbt das Handbuch-Text-Widget passend zum aktuellen Theme
+        (tk.Text zieht nicht automatisch mit, anders als CTk-Widgets)."""
+        theme.hilfe_text_stil_anwenden(self.hilfe_text, hell=hell)
 
     def kapitel_zeigen(self, kapitel_id: str):
         """Zeigt ein Handbuch-Kapitel mit einfacher Formatierung an."""

@@ -37,7 +37,7 @@ import numpy as np
 from .config import SpicaConfig
 from .signifikanz import farb_signifikanz
 
-EVIDENZ_VERSION = "1.1"
+EVIDENZ_VERSION = "1.2"
 
 # Katalogluecken: Fehlen in einem Katalog mit Vollstaendigkeitsgrenze,
 # nachdem das Objekt heller als deren Grenze ist (sonst zaehlt es nicht).
@@ -89,14 +89,29 @@ def bewerte(row, config: SpicaConfig | None = None) -> tuple[float, list[dict]]:
             add(f"luecke:{katalog}", gewicht,
                 f"heller als {katalog}-Vollstaendigkeitsgrenze, dort nicht gelistet")
 
-    # Farb-Auffaelligkeit, skaliert mit der Mahalanobis-Distanz zum Lokkus
+    # Farb-Auffaelligkeit, skaliert mit der Mahalanobis-Distanz zum Lokkus.
+    # Bevorzugt wird die beim Scan gespeicherte Distanz (farb_d, gegen den
+    # datengeschaetzten Kachel-Lokkus); sonst wird gegen den Config-Lokkus
+    # gerechnet. Liegt ein FDR-q-Wert vor (farb_q) und ist die Auffaelligkeit
+    # nach der Multiple-Testing-Korrektur nicht mehr signifikant
+    # (q >= config.fdr_alpha), werden keine Punkte vergeben.
     if "farbe_auffaellig" in grund:
-        d, _p = farb_signifikanz(_get(row, "farb_gr", float("nan")),
-                                 _get(row, "farb_ri", float("nan")), config)
+        d = _get(row, "farb_d", float("nan"))
+        if not (d is not None and np.isfinite(d)):
+            d, _p = farb_signifikanz(_get(row, "farb_gr", float("nan")),
+                                     _get(row, "farb_ri", float("nan")), config)
+        q = _get(row, "farb_q", float("nan"))
+        q_vorhanden = q is not None and np.isfinite(q)
         if np.isfinite(d):
-            wert = min(GEWICHT_FARBE_MAX, 5.0 * d)
-            add("farbe", wert,
-                f"{d:.1f} Sigma ausserhalb des stellaren Lokkus")
+            if (config.fdr_aktiv and q_vorhanden and q >= config.fdr_alpha):
+                add("farbe", 0.0,
+                    f"{d:.1f} Sigma ausserhalb des Lokkus, nach FDR-Korrektur "
+                    f"nicht signifikant (q={q:.3g} >= {config.fdr_alpha:g})")
+            else:
+                wert = min(GEWICHT_FARBE_MAX, 5.0 * d)
+                zusatz = f" (FDR-q={q:.3g})" if q_vorhanden else ""
+                add("farbe", wert,
+                    f"{d:.1f} Sigma ausserhalb des stellaren Lokkus{zusatz}")
         else:
             add("farbe", GEWICHT_FARBE_FALLBACK,
                 "ausserhalb des Farbfensters (Distanz nicht berechenbar)")
@@ -114,8 +129,15 @@ def bewerte(row, config: SpicaConfig | None = None) -> tuple[float, list[dict]]:
             f"Helligkeitsstreuung ueber PS1-Epochen (std={_get(row, 'var_std')})")
         chi2 = _get(row, "var_chi2")
         if chi2 is not None and np.isfinite(chi2) and chi2 > 3.0:
-            add("variabel_signifikant", GEWICHT_VARIABEL_SIGNIFIKANT,
-                f"Variabilitaet hochsignifikant (chi2_red={chi2:.1f})")
+            q = _get(row, "var_q", float("nan"))
+            if (config.fdr_aktiv and q is not None and np.isfinite(q)
+                    and q >= config.fdr_alpha):
+                add("variabel_signifikant", 0.0,
+                    f"chi2_red={chi2:.1f}, nach FDR-Korrektur nicht "
+                    f"signifikant (q={q:.3g} >= {config.fdr_alpha:g})")
+            else:
+                add("variabel_signifikant", GEWICHT_VARIABEL_SIGNIFIKANT,
+                    f"Variabilitaet hochsignifikant (chi2_red={chi2:.1f})")
 
     # Abzuege: bekannte Erklaerungen / Artefakt-Hinweise
     if "artefakt:heller_nachbar" in grund:

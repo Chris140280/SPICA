@@ -87,6 +87,8 @@ def test_hintergrundjob_fehler():
 
 def test_msg_var_fertig_fehler():
     app = _app_mock()
+    # Kandidat 5 ist selektiert, damit das UI aktualisiert wird
+    app.ausgewaehlter_kandidat = {"id": 5}
     gui.SpicaApp._msg_var_fertig(app, (5, "fehler", "Timeout"))
     app.var_button.configure.assert_called_with(
         state="normal", text="Variabilitaet pruefen")
@@ -96,13 +98,26 @@ def test_msg_var_fertig_fehler():
 
 def test_msg_var_fertig_ok():
     app = _app_mock()
-    app.ausgewaehlter_kandidat = None
+    # Kandidat 5 ist selektiert, damit das UI aktualisiert wird
+    app.ausgewaehlter_kandidat = {"id": 5}
     ergebnis = {"baender": {"g": {"n": 3, "std": 0.12}}, "variabel": True,
                 "max_std": 0.2, "n_epochen": 4, "zeitraum_tage": 10.0}
     gui.SpicaApp._msg_var_fertig(app, (5, "ok", ergebnis))
     text = app.var_ergebnis.configure.call_args.kwargs["text"]
     assert "VARIABEL" in text
     assert "g: n=3" in text
+
+
+def test_msg_var_fertig_andere_auswahl_kein_ui_update():
+    """Race-Condition-Schutz: Wenn ein anderer Kandidat selektiert ist,
+    wird das UI nicht mit dem Ergebnis des alten Kandidaten ueberschrieben."""
+    app = _app_mock()
+    app.ausgewaehlter_kandidat = {"id": 99}  # Anderer Kandidat selektiert
+    ergebnis = {"baender": {"g": {"n": 3, "std": 0.12}}, "variabel": True,
+                "max_std": 0.2, "n_epochen": 4, "zeitraum_tage": 10.0}
+    gui.SpicaApp._msg_var_fertig(app, (5, "ok", ergebnis))
+    # var_ergebnis.configure darf NICHT aufgerufen worden sein
+    app.var_ergebnis.configure.assert_not_called()
 
 
 def test_msg_tns_fertig_fehler_bucht_nicht_ab():

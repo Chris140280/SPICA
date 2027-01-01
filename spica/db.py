@@ -71,6 +71,11 @@ CREATE TABLE IF NOT EXISTS kandidaten (
     var_std         REAL,
     var_chi2        REAL,
     var_stetson     REAL,
+    var_p           REAL,
+    var_q           REAL,
+    farb_d          REAL,
+    farb_p          REAL,
+    farb_q          REAL,
     ps1_infoflag    INTEGER,
     n_filter        INTEGER,
     fremdsurvey_geprueft INTEGER NOT NULL DEFAULT 0,
@@ -102,6 +107,19 @@ CREATE TABLE IF NOT EXISTS katalog_versionen (
     katalog         TEXT PRIMARY KEY,
     version         TEXT NOT NULL,
     abgerufen       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS kachel_locus (
+    pixel_id        INTEGER NOT NULL,
+    nside           INTEGER NOT NULL,
+    locus_gr        REAL NOT NULL,
+    locus_ri        REAL NOT NULL,
+    kov_gr_gr       REAL NOT NULL,
+    kov_ri_ri       REAL NOT NULL,
+    kov_gr_ri       REAL NOT NULL,
+    n_sterne        INTEGER NOT NULL,
+    geschaetzt      TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (pixel_id, nside)
 );
 
 CREATE TABLE IF NOT EXISTS review_log (
@@ -146,6 +164,11 @@ MIGRATION_SPALTEN = {
         "var_std": "REAL",
         "var_chi2": "REAL",
         "var_stetson": "REAL",
+        "var_p": "REAL",
+        "var_q": "REAL",
+        "farb_d": "REAL",
+        "farb_p": "REAL",
+        "farb_q": "REAL",
         "ps1_infoflag": "INTEGER",
         "n_filter": "INTEGER",
         "fremdsurvey_geprueft": "INTEGER NOT NULL DEFAULT 0",
@@ -466,14 +489,23 @@ class Datenbank:
 
     def variabel_setzen(self, kandidat_id: int, std: float,
                         chi2: float | None = None,
-                        stetson: float | None = None):
+                        stetson: float | None = None,
+                        p: float | None = None):
         """Speichert Variabilitaet mit optionalen Signifikanzkennzahlen."""
         self.conn.execute(
             """UPDATE kandidaten SET variabel = 1, var_std = ?,
                    var_chi2 = COALESCE(?, var_chi2),
-                   var_stetson = COALESCE(?, var_stetson)
+                   var_stetson = COALESCE(?, var_stetson),
+                   var_p = COALESCE(?, var_p)
                WHERE id = ?""",
-            (std, chi2, stetson, kandidat_id))
+            (std, chi2, stetson, p, kandidat_id))
+        self.conn.commit()
+
+    def var_p_setzen(self, kandidat_id: int, p: float):
+        """Speichert den Chi²-p-Wert eines Variabilitaets-Tests."""
+        self.conn.execute(
+            "UPDATE kandidaten SET var_p = ? WHERE id = ?",
+            (p, kandidat_id))
         self.conn.commit()
 
     def online_info_setzen(self, kandidat_id: int, info: str,
@@ -501,6 +533,68 @@ class Datenbank:
             """UPDATE kandidaten SET alerts_geprueft = 1, alerts_aktiv = ?,
                    alerts_info = ? WHERE id = ?""",
             (int(aktiv), info, kandidat_id))
+        self.conn.commit()
+
+    # --- Stellarer Lokkus pro Kachel (datengeschaetzt, gecacht) -----------
+
+    def locus_speichern(self, pixel_id: int, nside: int, locus: dict):
+        """Cacht eine Lokkus-Schaetzung (Dict aus locus.schaetze_locus)."""
+        kov = locus["kov"]
+        self.conn.execute(
+            """INSERT INTO kachel_locus
+                   (pixel_id, nside, locus_gr, locus_ri,
+                    kov_gr_gr, kov_ri_ri, kov_gr_ri, n_sterne, geschaetzt)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+               ON CONFLICT(pixel_id, nside) DO UPDATE SET
+                   locus_gr=excluded.locus_gr, locus_ri=excluded.locus_ri,
+                   kov_gr_gr=excluded.kov_gr_gr, kov_ri_ri=excluded.kov_ri_ri,
+                   kov_gr_ri=excluded.kov_gr_ri, n_sterne=excluded.n_sterne,
+                   geschaetzt=excluded.geschaetzt""",
+            (pixel_id, nside, locus["gr"], locus["ri"],
+             kov[0][0], kov[1][1], kov[0][1], int(locus["n"])))
+        self.conn.commit()
+
+    def locus_laden(self, pixel_id: int, nside: int):
+        """Liefert die gecachte Lokkus-Zeile der Kachel oder None."""
+        cur = self.conn.execute(
+            "SELECT * FROM kachel_locus WHERE pixel_id = ? AND nside = ?",
+            (pixel_id, nside))
+        return cur.fetchone()
+
+    # --- Signifikanzwerte & FDR-q-Werte ------------------------------------
+
+    def farb_signifikanz_setzen_batch(self, eintraege: list[tuple]):
+        """Speichert (obj_id, farb_d, farb_p) fuer viele Kandidaten.
+
+        None-Werte (nicht berechenbar) ueberschreiben bestehende Werte
+        nicht (COALESCE), damit spaetere Nachpruefungen nichts verlieren.
+        """
+        if not eintraege:
+            return
+        self.conn.executemany(
+            """UPDATE kandidaten SET
+                   farb_d = COALESCE(?, farb_d),
+                   farb_p = COALESCE(?, farb_p)
+               WHERE obj_id = ?""",
+            [(d, p, oid) for oid, d, p in eintraege])
+        self.conn.commit()
+
+    def signifikanz_werte(self):
+        """(id, farb_p, var_p) aller aktiven Kandidaten (FDR-Familien)."""
+        cur = self.conn.execute(
+            """SELECT id, farb_p, var_p FROM kandidaten
+               WHERE verworfen = 0""")
+        return cur.fetchall()
+
+    def q_werte_setzen_batch(self, eintraege: list[tuple], spalte: str):
+        """Schreibt FDR-q-Werte; spalte muss 'farb_q' oder 'var_q' sein."""
+        if spalte not in ("farb_q", "var_q"):
+            raise ValueError(f"Ungueltige q-Spalte: {spalte}")
+        if not eintraege:
+            return
+        self.conn.executemany(
+            f"UPDATE kandidaten SET {spalte} = ? WHERE id = ?",
+            [(q, kid) for kid, q in eintraege])
         self.conn.commit()
 
     # --- Zusatzpruefungen (PS1-Qualitaetsflags, Multi-Filter) -------------
@@ -563,7 +657,8 @@ class Datenbank:
                         grund, farb_gr, farb_ri, variabel, var_std, sichtungen,
                         mensch_status, notiz, cutout_pfad,
                         online_info, online_info_abgerufen, pm_ra, pm_dec,
-                        tns_geprueft, tns_name, n_filter, ps1_infoflag
+                        tns_geprueft, tns_name, n_filter, ps1_infoflag,
+                        erste_sichtung
                  FROM kandidaten WHERE verworfen = 0"""
         params: list = []
         if nur_ausgedehnt:

@@ -37,17 +37,16 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 
 import customtkinter as ctk
-from PIL import Image, ImageTk
+from PIL import Image
 
 from . import __version__
-from . import scanmap
+from . import theme
 from .config import SpicaConfig
 from .crawler import Crawler
 from .db import Datenbank
@@ -68,10 +67,9 @@ _gui_schutz_installieren()  # Scrollbar-Re-Entranz-Sperre vor Widget-Erzeugung
 from .hilfe import KAPITEL
 from .gui_frames import FlowFrame, HilfeFrame, InfoFrame
 from .gui_common import (ASSETS, ERSTELLER, log, QueueHandler, _textbox_append,
-                         POLL_INTERVALL_MS, SCANMAP_TICK_MS,
-                         SCANMAP_TICK_LEERLAUF_MS, SCANMAP_STATUS_INTERVALL_S,
+                         POLL_INTERVALL_MS,
                          START_VERZOEGERUNG_MS, BEENDEN_NACH_UPDATE_MS,
-                         SCANMAP_BREITE, SCANMAP_HOEHE, FARBE_WARNUNG,
+                         FARBE_WARNUNG,
                          FARBE_FEHLER, FARBE_FEHLER_HOVER, FARBE_GRAU,
                          FARBE_NAV_AKTIV, FARBE_NAV_INAKTIV)
 
@@ -135,6 +133,7 @@ _SORT_SCHLUESSEL = {
             ("S", r["simbad_geprueft"]), ("G", r["gaia_geprueft"]),
             ("N", r["ned_geprueft"])]),
     "evidenz": lambda r: bewerte(r)[0],
+    "scandatum": lambda r: r["erste_sichtung"] or "",
 }
 
 
@@ -181,6 +180,12 @@ class SpicaApp(ctk.CTk):
         self.report_callback_exception = self._callback_exception_behandeln
 
         self.config = SpicaConfig()
+        # Theme vor dem Widget-Bau anwenden: der gespeicherte Fensterzustand
+        # hat Vorrang vor der Config (zur Laufzeit umschaltbar, s. Sidebar).
+        zustand = lade_fensterzustand(self.config)
+        self._helles_theme = bool(zustand.get("helles_theme",
+                                             self.config.helles_theme))
+        theme.setze_theme(self._helles_theme)
         richtung_logging_ein(self.config)
         self.db = Datenbank(self.config.datenbank_pfad)
         self.log_queue: queue.Queue = queue.Queue()
@@ -193,20 +198,11 @@ class SpicaApp(ctk.CTk):
         self._aktive_tab = "dashboard"
         self._kandidaten_map = {}
         self._update_dlg = None  # offenes Update-Dialogfenster (Duplikat-Schutz)
-
-        # Zustand der Scan-Animation (Dashboard rechts)
-        self._scanmap_raster = None      # Kachel-ID je Bildpixel (lazy)
-        self._scanmap_raster_key = None  # (nside, breite, hoehe) des Rasters
-        self._scanmap_render_breite = SCANMAP_BREITE   # aktuelle Rendergroesse
-        self._scanmap_render_hoehe = SCANMAP_HOEHE
-        self._scanmap_resize_timer = None
-        self._scanmap_basis = None       # eingefärbtes Basisbild (numpy)
-        self._scanmap_zentren = []       # (ra, dec) der Kandidaten-Kacheln
-        self._scanmap_ref = None         # PhotoImage-Referenz gegen GC
-        self._scanmap_phase = 0.0        # Sweep-Position
-        self._scanmap_phase_marker = 0.0  # Puls-Phase der Kandidaten-Marker
-        self._scanmap_letzter_refresh = 0.0
-        self._scanmap_letzter_status_text = ""
+        self._update_setup_pfad = None  # Setup-Pfad fuer Backup-Callback
+        self._db_restore_context = None  # Kontext fuer DB-Wiederherstellung
+        self._update_download_aktiv = False  # laeuft gerade ein Update-Download?
+        self._update_abgebrochen = False  # Dialog waehrend Download geschlossen?
+        self._shortcut_dlg = None  # offener Shortcut-Dialog (Duplikat-Schutz)
 
         self.title("SPICA \u2013 Survey Pipeline for Identifying Celestial Anomalies")
         self.geometry("1280x800")
@@ -228,7 +224,7 @@ class SpicaApp(ctk.CTk):
         self.frame_info = InfoFrame(self)
 
         # Fensterzustand (Geometrie + letzter Tab) wiederherstellen
-        zustand = lade_fensterzustand(self.config)
+        # (zustand wurde oben fuer das Theme bereits geladen)
         if zustand.get("geometrie"):
             self.geometry(zustand["geometrie"])
         tab = zustand.get("tab")
@@ -237,9 +233,6 @@ class SpicaApp(ctk.CTk):
         self._richte_shortcuts_ein()
         self.after(POLL_INTERVALL_MS, self._queue_polling)
         self.protocol("WM_DELETE_WINDOW", self._beenden)
-
-        # Scan-Animation auf dem Dashboard (eigener, leichter Tick)
-        self.after(SCANMAP_TICK_MS, self._scanmap_tick)
 
         # Auto-Backup + Update-Check beim Start (in Background-Thread)
         self.after(START_VERZOEGERUNG_MS, self._auto_backup_und_update_check)
@@ -283,6 +276,30 @@ class SpicaApp(ctk.CTk):
                      font=ctk.CTkFont(size=10), text_color=FARBE_GRAU,
                      justify="center").grid(row=8, column=0, padx=10, pady=16)
 
+        self.btn_theme = ctk.CTkButton(
+            self.sidebar, text=self._theme_button_text(), height=28,
+            command=self._theme_umschalten)
+        self.btn_theme.grid(row=9, column=0, padx=16, pady=(0, 12), sticky="ew")
+
+    def _theme_button_text(self) -> str:
+        return "Theme: Hell" if self._helles_theme else "Theme: Dunkel"
+
+    def _theme_umschalten(self):
+        """Schaltet zwischen hellem und dunklem Theme um.
+
+        CTk-Widgets folgen dem Appearance-Mode automatisch; Treeview und
+        Handbuch-Text (tk-Widgets mit harten Farben) werden hier neu
+        eingefärbt. Die Wahl wird im Fensterzustand gespeichert.
+        """
+        self._helles_theme = not self._helles_theme
+        theme.setze_theme(self._helles_theme)
+        theme.treeview_stil_anwenden(self._treeview_style,
+                                     hell=self._helles_theme)
+        self.frame_hilfe.stil_anwenden(hell=self._helles_theme)
+        self.btn_theme.configure(text=self._theme_button_text())
+        _fensterzustand_aktualisieren(self.config,
+                                      helles_theme=self._helles_theme)
+
     def _zeige(self, key: str):
         self._aktive_tab = key
         for name, frame in (("dashboard", self.frame_dashboard),
@@ -312,7 +329,8 @@ class SpicaApp(ctk.CTk):
 
         Bindings am Hauptfenster gelten fuer alle Kind-Widgets (der
         Fenstertoplevel steht in deren Bindtags); Escape zusaetzlich global,
-        damit es auch in modalen Dialogen greift.
+        damit es auch in modalen Dialogen greift - schliesst aber nur den
+        obersten Dialog (mit Grab), nicht alle.
         """
         self.bind("<F1>", lambda _e: self._shortcut_dialog_oeffnen())
         self.bind("<F5>", lambda _e: self._shortcut_aktualisieren())
@@ -334,10 +352,28 @@ class SpicaApp(ctk.CTk):
         self.entry_suche.focus_set()
 
     def _shortcut_dialog_schliessen(self):
-        """Escape: offene Dialog-Fenster schliessen."""
-        for kind in self.winfo_children():
-            if isinstance(kind, ctk.CTkToplevel) and kind.winfo_exists():
-                kind.destroy()
+        """Escape: obersten Dialog schliessen (den mit Grab), nicht alle.
+
+        Frueher wurden alle CTkToplevels geschlossen - das zerstoerte
+        z. B. den Config-Editor mit allen Eingaben oder den Update-Dialog
+        mitten im Download. Jetzt wird nur der Dialog geschlossen, der
+        aktuell den Grab hält (also der oberste modale Dialog).
+        """
+        grab = self.grab_current()
+        if grab is not None:
+            # Den Toplevel-Vorfahren des Grab-Widgets finden
+            widget = grab
+            while widget is not None:
+                if isinstance(widget, ctk.CTkToplevel):
+                    if widget.winfo_exists():
+                        widget.destroy()
+                    return
+                widget = widget.master
+        # Kein Grab: falls genau ein Dialog offen ist, diesen schliessen
+        dialoge = [k for k in self.winfo_children()
+                   if isinstance(k, ctk.CTkToplevel) and k.winfo_exists()]
+        if len(dialoge) == 1:
+            dialoge[0].destroy()
 
     def _shortcut_details_zeigen(self):
         """Enter in der Liste: Details der fokussierten Zeile anzeigen."""
@@ -364,12 +400,20 @@ class SpicaApp(ctk.CTk):
         """Oeffnet die Uebersicht der Tastatur-Shortcuts als Dialog.
 
         Escape schliesst ihn ueber das globale Binding
-        (_shortcut_dialog_schliessen) wieder.
+        (_shortcut_dialog_schliessen) wieder. Duplikat-Schutz:
+        Bei bereits offenem Dialog wird dieser in den Vordergrund geholt.
         """
+        if (self._shortcut_dlg is not None
+                and self._shortcut_dlg.winfo_exists()):
+            self._shortcut_dlg.lift()
+            self._shortcut_dlg.focus_set()
+            return
+
         dlg = ctk.CTkToplevel(self)
         dlg.title("Tastatur-Shortcuts")
         dlg.transient(self)
         dlg.grab_set()
+        self._shortcut_dlg = dlg
 
         ctk.CTkLabel(dlg, text="Tastatur-Shortcuts",
                      font=ctk.CTkFont(size=18, weight="bold")).grid(
@@ -442,15 +486,13 @@ class SpicaApp(ctk.CTk):
                                              text_color=FARBE_GRAU)
         self.dashboard_status.grid(row=3, column=0, sticky="w", padx=8, pady=8)
 
-        # Unterer Bereich zweigeteilt: Live-Log links, Scan-Animation rechts
+        # Unterer Bereich: Live-Log ueber die volle Breite
         unten = ctk.CTkFrame(self.frame_dashboard, fg_color="transparent")
         unten.grid(row=4, column=0, sticky="nsew", padx=8, pady=(4, 8))
-        unten.grid_columnconfigure(0, weight=1, uniform="dashboard_unten")
-        unten.grid_columnconfigure(1, weight=1, uniform="dashboard_unten")
+        unten.grid_columnconfigure(0, weight=1)
         unten.grid_rowconfigure(1, weight=1)
         self.frame_dashboard.grid_rowconfigure(4, weight=1)
 
-        # Links: Live-Log (Terminal-Ansicht fuer alle Aufgaben)
         ctk.CTkLabel(unten, text="Live-Log",
                      font=ctk.CTkFont(size=14, weight="bold"),
                      anchor="w").grid(row=0, column=0, sticky="w",
@@ -458,35 +500,8 @@ class SpicaApp(ctk.CTk):
         self.dashboard_log_box = ctk.CTkTextbox(
             unten, wrap="word", height=240,
             font=ctk.CTkFont(family="Consolas", size=12))
-        self.dashboard_log_box.grid(row=1, column=0, sticky="nsew",
-                                    padx=(0, 4))
+        self.dashboard_log_box.grid(row=1, column=0, sticky="nsew")
         self.dashboard_log_box.configure(state="disabled")
-
-        # Rechts: Scan-Animation (HEALPix-Kachelstatus als Himmelskarte)
-        ctk.CTkLabel(unten, text="Scan-Animation",
-                     font=ctk.CTkFont(size=14, weight="bold"),
-                     anchor="w").grid(row=0, column=1, sticky="w",
-                                      pady=(0, 2))
-        self.scanmap_label = tk.Label(unten, bg="#2b2b2b",
-                                      highlightthickness=0)
-        self.scanmap_label.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
-        self.scanmap_label.bind("<Configure>", self._scanmap_label_resize)
-
-        # Legende + Statuszeile unter der Karte
-        legende = ctk.CTkFrame(unten, fg_color="transparent")
-        legende.grid(row=2, column=1, sticky="w", padx=(4, 0), pady=(2, 0))
-        for i, (farbe, text) in enumerate([
-                ("#1e783c", "fertig"), ("#a53232", "Fehler"),
-                ("#eba528", "Kandidaten"), ("#414150", "uebersprungen"),
-                ("#101624", "offen")]):
-            tk.Label(legende, bg=farbe, width=2, height=1,
-                     highlightthickness=0).grid(row=0, column=i * 2,
-                                                padx=(0, 2))
-            ctk.CTkLabel(legende, text=text, font=ctk.CTkFont(size=11)).grid(
-                row=0, column=i * 2 + 1, padx=(0, 8))
-        self.scanmap_status = ctk.CTkLabel(
-            unten, text="", text_color=FARBE_GRAU, font=ctk.CTkFont(size=11))
-        self.scanmap_status.grid(row=3, column=1, sticky="w", padx=(4, 0))
 
     def _aktualisiere_dashboard(self):
         try:
@@ -498,119 +513,6 @@ class SpicaApp(ctk.CTk):
             lbl.configure(text=str(statistik.get(schluessel, "-")))
         self.dashboard_status.configure(
             text=f"Datenbank: {self.config.datenbank_pfad}")
-
-    # ------------------------------------------------------ Scan-Animation
-
-    def _scanmap_label_resize(self, event):
-        """Plant bei Groessenaenderung des Labels ein Neu-Rendern (entprellt).
-
-        Die Himmelskarte behaelt ihr 2:1-Seitenverhaeltnis (RA 360 / DEC 180);
-        das Bild wird in der Label-Flaeche zentriert dargestellt.
-        """
-        if event.width < 50 or event.height < 50:
-            return  # noch nicht gemappt oder minimiert
-        if event.width / event.height > 2.0:
-            hoehe = event.height
-            breite = hoehe * 2
-        else:
-            breite = event.width
-            hoehe = max(1, event.width // 2)
-        if (abs(breite - self._scanmap_render_breite) < 24
-                and abs(hoehe - self._scanmap_render_hoehe) < 24):
-            return  # Aenderung zu klein, kein Neu-Rendern noetig
-        self._scanmap_render_breite = breite
-        self._scanmap_render_hoehe = hoehe
-        if self._scanmap_resize_timer is not None:
-            try:
-                self.after_cancel(self._scanmap_resize_timer)
-            except Exception:
-                pass
-        self._scanmap_resize_timer = self.after(300, self._scanmap_groesse_uebernehmen)
-
-    def _scanmap_groesse_uebernehmen(self):
-        """Invalidiert die Raster-Caches, damit neu in der Zielgroesse
-        gerendert wird (wird entprellt aus _scanmap_label_resize aufgerufen)."""
-        self._scanmap_resize_timer = None
-        self._scanmap_raster = None
-        self._scanmap_raster_key = None
-        self._scanmap_basis = None
-        self._scanmap_letzter_refresh = 0.0  # Kachelstatus neu laden
-
-    def _scanmap_tick(self):
-        """Tick fuer die Dashboard-Karte; im Leerlauf gedrosselt."""
-        try:
-            if self._aktive_tab == "dashboard" and self.winfo_exists():
-                self._scanmap_frame_zeichnen()
-        except Exception:
-            pass  # Animation darf die GUI nie zum Absturz bringen
-        # Nur bei aktivem Scan oder vorhandenen Kandidaten-Markern schnell
-        # takten, sonst CPU schonen.
-        aktiv = (bool(self.worker and self.worker.is_alive())
-                 or bool(self._scanmap_zentren))
-        self.after(SCANMAP_TICK_MS if aktiv else SCANMAP_TICK_LEERLAUF_MS,
-                   self._scanmap_tick)
-
-    def _scanmap_frame_zeichnen(self):
-        """Zeichnet ein Animations-Frame: Basisbild + optional Radar-Sweep."""
-        scan_aktiv = bool(self.worker and self.worker.is_alive())
-        nside = self.config.nside
-
-        # Raster lazy aufbauen (bei nside- oder Groessenwechsel neu)
-        raster_key = (nside, self._scanmap_render_breite, self._scanmap_render_hoehe)
-        if self._scanmap_raster is None or self._scanmap_raster_key != raster_key:
-            self._scanmap_raster = scanmap.pixel_raster(
-                nside, self._scanmap_render_breite, self._scanmap_render_hoehe)
-            self._scanmap_raster_key = raster_key
-            self._scanmap_basis = None
-            self._scanmap_letzter_refresh = 0.0
-
-        # Kachel-Status alle 2 s aus der DB nachladen
-        jetzt = time.monotonic()
-        if jetzt - self._scanmap_letzter_refresh > SCANMAP_STATUS_INTERVALL_S:
-            self._scanmap_status_laden(nside)
-            self._scanmap_letzter_refresh = jetzt
-
-        if self._scanmap_basis is None:
-            return
-
-        # Pulsierende Kandidaten-Marker (laufen auch im Leerlauf, damit
-        # Kandidaten auf der Karte ins Auge fallen)
-        self._scanmap_phase_marker = (self._scanmap_phase_marker + 0.12) % 6.2832
-        bild = scanmap.marker_zeichnen(
-            self._scanmap_basis, self._scanmap_zentren,
-            phase=self._scanmap_phase_marker)
-
-        if scan_aktiv:
-            # Radar-Sweep laeuft nur, waehrend ein Scan aktiv ist
-            self._scanmap_phase = ((self._scanmap_phase + 6.0)
-                                   % self._scanmap_render_breite)
-            bild = scanmap.radar_sweep(bild, self._scanmap_phase)
-
-        photo = ImageTk.PhotoImage(Image.fromarray(bild))
-        self.scanmap_label.configure(image=photo)
-        self._scanmap_ref = photo
-        status_text = (("Scan laeuft - Sweep aktiv" if scan_aktiv
-                        else "Kein Scan aktiv")
-                       + f"  |  nside={nside}  |  RA 0-360°, DEC +90..-90°")
-        if status_text != self._scanmap_letzter_status_text:
-            self.scanmap_status.configure(text=status_text)
-            self._scanmap_letzter_status_text = status_text
-
-    def _scanmap_status_laden(self, nside: int):
-        """Liest Kachel-Status und Kandidaten-Kacheln aus der DB (GUI-Thread)."""
-        try:
-            status = {pid: st for pid, st in self.db.conn.execute(
-                "SELECT pixel_id, status FROM kacheln WHERE nside = ?",
-                (nside,))}
-            kandidat_pixel = {r[0] for r in self.db.conn.execute(
-                "SELECT DISTINCT pixel_id FROM kandidaten "
-                "WHERE verworfen = 0 AND pixel_id IS NOT NULL")}
-        except sqlite3.Error:
-            return
-        self._scanmap_basis = scanmap.basis_karte(
-            nside, self._scanmap_raster, status, kandidat_pixel,
-            dec_min_panstarrs=self.config.dec_min_panstarrs)
-        self._scanmap_zentren = scanmap.kandidat_zentren(nside, kandidat_pixel)
 
     def _report_erzeugen(self):
         try:
@@ -681,21 +583,53 @@ class SpicaApp(ctk.CTk):
                 "Fortfahren?"):
             return
 
-        # Sicherheits-Backup der aktuellen DB, dann ersetzen und neu oeffnen
-        backup_erstellen(self.config.datenbank_pfad,
-                         self.config.backup_ordner,
-                         self.config.backup_max_anzahl)
+        # Kontext fuer den Callback speichern
+        self._db_restore_context = {
+            "pfad": pfad, "n_kand": n_kand, "n_kach": n_kach,
+        }
+
+        # Schritt 1: Sicherheits-Backup im Hintergrund (DB bleibt geoeffnet,
+        # SQLite Backup-API funktioniert im WAL-Modus auch bei offener DB)
+        self.dashboard_status.configure(
+            text="Erstelle Sicherheits-Backup...", text_color=FARBE_GRAU)
+        self._starte_hintergrundjob(
+            lambda: backup_erstellen(
+                self.config.datenbank_pfad,
+                self.config.backup_ordner,
+                self.config.backup_max_anzahl),
+            "db_restore_backup_fertig")
+
+    def _msg_db_restore_backup_fertig(self, wert):
+        """Schritt 2 der DB-Wiederherstellung: Datei ersetzen und neu oeffnen.
+
+        Läuft im GUI-Thread nach Abschluss des Hintergrund-Backups.
+        Das Ersetzen selbst ist schnell (Datei-Kopie), daher hier im
+        GUI-Thread unkritisch.
+        """
+        _context, status, backup_pfad = wert
+        ctx = self._db_restore_context
+        if ctx is None:
+            return
+        self._db_restore_context = None
+
+        if status == "ok" and backup_pfad:
+            self._log_append(f"Sicherheits-Backup: {backup_pfad.name}")
+        else:
+            self._log_append("Sicherheits-Backup fehlgeschlagen - fahre trotzdem fort.")
+
+        # Schritt 2: DB schliessen, Datei ersetzen, neu oeffnen (schnell)
         self.db.close()
-        ok = datenbank_datei_ersetzen(pfad, self.config.datenbank_pfad)
+        ok = datenbank_datei_ersetzen(ctx["pfad"], self.config.datenbank_pfad)
         self.db = Datenbank(self.config.datenbank_pfad)
 
         if ok:
             self.dashboard_status.configure(
-                text=f"Datenbank geladen: {n_kand} Kandidaten, {n_kach} Kacheln",
+                text=f"Datenbank geladen: {ctx['n_kand']} Kandidaten, "
+                     f"{ctx['n_kach']} Kacheln",
                 text_color=FARBE_GRAU)
             self._log_append(
-                f"Datenbank wiederhergestellt: {pfad} "
-                f"({n_kand} Kandidaten, {n_kach} Kacheln)")
+                f"Datenbank wiederhergestellt: {ctx['pfad']} "
+                f"({ctx['n_kand']} Kandidaten, {ctx['n_kach']} Kacheln)")
             self._aktualisiere_dashboard()
             if self._aktive_tab == "kandidaten":
                 self._kandidaten_laden()
@@ -707,13 +641,13 @@ class SpicaApp(ctk.CTk):
     def _auto_backup_und_update_check(self):
         """Wird beim Start aufgerufen: Auto-Backup + Update-Check."""
         if self.config.backup_bei_start:
-            pfad = backup_erstellen(
-                self.config.datenbank_pfad,
-                self.config.backup_ordner,
-                self.config.backup_max_anzahl,
-            )
-            if pfad:
-                self._log_append(f"Auto-Backup: {pfad.name}")
+            self._starte_hintergrundjob(
+                lambda: backup_erstellen(
+                    self.config.datenbank_pfad,
+                    self.config.backup_ordner,
+                    self.config.backup_max_anzahl,
+                ),
+                "backup_fertig")
 
         if self.config.update_check_aktiv:
             self._starte_hintergrundjob(geprueft_aktuellste_version, "update_fertig")
@@ -721,17 +655,18 @@ class SpicaApp(ctk.CTk):
     # ---------------------------------------------------------- Auto-Update
 
     def _update_dialog_oeffnen(self, ergebnis: dict):
-        """Dialog: neue Version herunterladen und automatisch installieren?
+        """Dialog Schritt 1: neue Version herunterladen.
 
         Nur in der installierten (gefrorenen) App sinnvoll - im Dev-Betrieb
         (py spica_gui.py) faellt der Aufrufer auf den Browser-Link zurueck.
+        Nach dem Download oeffnet sich ein zweiter Dialog zum Starten des Setups.
         """
         if self._update_dlg is not None and self._update_dlg.winfo_exists():
             return  # Dialog ist bereits offen
 
         dlg = ctk.CTkToplevel(self)
         dlg.title("SPICA Update")
-        dlg.geometry("480x300")
+        dlg.geometry("480x280")
         dlg.transient(self)
         self._update_dlg = dlg
 
@@ -741,10 +676,7 @@ class SpicaApp(ctk.CTk):
             f"(installiert: {ergebnis['aktuell']}).\n\n"
             f"Release: {ergebnis['release_name']}\n"
             f"Download: {ergebnis.get('asset_name', '')} ({gross_mb:.0f} MB)\n\n"
-            "Herunterladen und installieren?\n"
-            "SPICA wird dazu kurz beendet, das Setup startet mit "
-            "UAC-Bestaetigung,\nund SPICA wird anschliessend neu gestartet. "
-            "Vorher wird ein Backup erstellt.")
+            "Update jetzt herunterladen?")
         ctk.CTkLabel(dlg, text=info, justify="left", wraplength=440).pack(
             padx=20, pady=(20, 10))
 
@@ -757,7 +689,7 @@ class SpicaApp(ctk.CTk):
         button_frame = ctk.CTkFrame(dlg, fg_color="transparent")
         button_frame.pack(pady=15)
         self._update_ja_button = ctk.CTkButton(
-            button_frame, text="Ja, installieren",
+            button_frame, text="Herunterladen",
             command=lambda: self._update_download_starten(ergebnis))
         self._update_ja_button.pack(side="left", padx=10)
         self._update_nein_button = ctk.CTkButton(
@@ -768,48 +700,93 @@ class SpicaApp(ctk.CTk):
         dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
         dlg.grab_set()
 
-    def _update_download_starten(self, ergebnis: dict):
-        """Startet den Download in einem Worker-Thread."""
-        self._update_ja_button.configure(state="disabled")
-        self._update_nein_button.configure(state="disabled")
-        self._update_status.configure(text="Laedt herunter...",
-                                      text_color=FARBE_GRAU)
+        # Abbruch erkennen: Wenn der Dialog waehrend des Downloads
+        # geschlossen wird (X-Button, Escape), soll der zweite Dialog
+        # nicht mehr automatisch aufpoppen.
+        # Achtung: <Destroy> propagiert von Kind-Widgets zum Parent —
+        # daher auf event.widget == dlg pruefen, sonst feuert der Handler
+        # fuer jedes Kind-Widget einzeln.
+        def _bei_dialog_zerstoert(event):
+            if event.widget is not dlg:
+                return
+            if self._update_download_aktiv:
+                self._update_abgebrochen = True
+                self._log_append("Update-Download laeuft im Hintergrund weiter.")
+        dlg.bind("<Destroy>", _bei_dialog_zerstoert)
 
-        def job():
-            ziel_ordner = Path(tempfile.gettempdir()) / "SPICA-Update"
+    def _update_setup_dialog_oeffnen(self, setup_pfad: Path):
+        """Dialog Schritt 2: Download fertig, Setup jetzt starten?
 
-            def fortschritt(geladen, gesamt):
-                self.log_queue.put(("update_fortschritt", (geladen, gesamt)))
+        Wird nach erfolgreichem Download aus _update_download_auswerten
+        aufgerufen. Der Benutzer entscheidet, wann das Setup gestartet wird.
+        """
+        if self._update_dlg is not None and self._update_dlg.winfo_exists():
+            try:
+                self._update_dlg.grab_release()
+            except Exception:
+                pass
+            self._update_dlg.destroy()
 
-            return update_herunterladen(ergebnis, ziel_ordner, fortschritt)
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("SPICA Update - Download fertig")
+        dlg.geometry("480x240")
+        dlg.transient(self)
+        self._update_dlg = dlg
 
-        self._starte_hintergrundjob(job, "update_download_fertig")
+        info = (
+            f"Download abgeschlossen und geprueft:\n"
+            f"{setup_pfad.name}\n\n"
+            "Setup jetzt starten?\n\n"
+            "SPICA wird beendet, das Setup startet mit UAC-Bestaetigung.\n"
+            "Vorher wird ein Backup der Datenbank erstellt.\n"
+            "Nach der Installation wird SPICA automatisch neu gestartet.")
+        ctk.CTkLabel(dlg, text=info, justify="left", wraplength=440).pack(
+            padx=20, pady=(20, 10))
 
-    def _update_download_auswerten(self, res: dict):
-        """Wird im GUI-Thread nach dem Download aufgerufen."""
-        if not res.get("erfolg"):
-            fehler = res.get("fehler", "Unbekannter Fehler")
-            self._log_append(f"Update-Download fehlgeschlagen: {fehler}")
-            if self._update_dlg is not None and self._update_dlg.winfo_exists():
-                self._update_status.configure(text=f"Fehler: {fehler}",
-                                              text_color=FARBE_FEHLER)
-                self._update_ja_button.configure(state="normal")
-                self._update_nein_button.configure(state="normal")
-            return
+        button_frame = ctk.CTkFrame(dlg, fg_color="transparent")
+        button_frame.pack(pady=15)
+        self._update_setup_button = ctk.CTkButton(
+            button_frame, text="Setup jetzt starten",
+            command=lambda: self._update_setup_starten(setup_pfad))
+        self._update_setup_button.pack(side="left", padx=10)
+        self._update_spaeter_button = ctk.CTkButton(
+            button_frame, text="Später", fg_color=FARBE_GRAU,
+            command=dlg.destroy)
+        self._update_spaeter_button.pack(side="left", padx=10)
 
-        pfad = res["pfad"]
-        self._log_append(f"Update heruntergeladen und geprueft: {pfad.name}")
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.grab_set()
 
-        # Frisch-Backup vor dem Upgrade
-        try:
-            backup = backup_erstellen(
+    def _update_setup_starten(self, setup_pfad: Path):
+        """Startet das Setup nach Bestaetigung im zweiten Dialog.
+
+        Erstellt ein Backup (Hintergrundjob), startet dann den
+        PowerShell-Helper und beendet SPICA.
+        """
+        self._update_setup_button.configure(state="disabled")
+        self._update_spaeter_button.configure(state="disabled")
+
+        pfad = setup_pfad
+        self._log_append(f"Setup wird gestartet: {pfad.name}")
+        self._update_setup_pfad = pfad  # fuer den Callback speichern
+
+        # Backup als Hintergrundjob (blockiert sonst die GUI)
+        self._starte_hintergrundjob(
+            lambda: backup_erstellen(
                 self.config.datenbank_pfad,
                 self.config.backup_ordner,
-                self.config.backup_max_anzahl)
-            if backup:
-                self._log_append(f"Backup vor Update: {backup.name}")
-        except Exception as e:
-            self._log_append(f"Backup vor Update fehlgeschlagen: {e}")
+                self.config.backup_max_anzahl),
+            "update_backup_fertig")
+
+    def _msg_update_backup_fertig(self, wert):
+        """Nach dem Backup vor dem Update: Helper starten und SPICA beenden."""
+        _context, status, backup_pfad = wert
+        pfad = self._update_setup_pfad
+
+        if status == "ok" and backup_pfad:
+            self._log_append(f"Backup vor Update: {backup_pfad.name}")
+        else:
+            self._log_append("Backup vor Update fehlgeschlagen - fahre trotzdem fort.")
 
         # Helper starten, der nach dem Beenden das Setup ausfuehrt
         try:
@@ -826,14 +803,63 @@ class SpicaApp(ctk.CTk):
         except Exception as e:
             self._log_append(f"Update-Helper konnte nicht starten: {e}")
             if self._update_dlg is not None and self._update_dlg.winfo_exists():
-                self._update_status.configure(
-                    text=f"Fehler: {e}", text_color=FARBE_FEHLER)
+                self._update_setup_button.configure(state="normal")
+                self._update_spaeter_button.configure(state="normal")
+            return
+
+        self._log_append("SPICA wird beendet - Setup startet.")
+        self.after(BEENDEN_NACH_UPDATE_MS, self._beenden)
+
+    def _update_download_starten(self, ergebnis: dict):
+        """Startet den Download in einem Worker-Thread."""
+        self._update_download_aktiv = True
+        self._update_abgebrochen = False
+        self._update_ja_button.configure(state="disabled")
+        self._update_nein_button.configure(state="disabled")
+        self._update_status.configure(text="Laedt herunter...",
+                                      text_color=FARBE_GRAU)
+
+        def job():
+            ziel_ordner = Path(tempfile.gettempdir()) / "SPICA-Update"
+
+            def fortschritt(geladen, gesamt):
+                self.log_queue.put(("update_fortschritt", (geladen, gesamt)))
+
+            return update_herunterladen(ergebnis, ziel_ordner, fortschritt)
+
+        self._starte_hintergrundjob(job, "update_download_fertig")
+
+    def _update_download_auswerten(self, res: dict):
+        """Wird im GUI-Thread nach dem Download aufgerufen.
+
+        Bei Erfolg wird der zweite Dialog geoeffnet, in dem der Benutzer
+        das Starten des Setups bestaetigen kann - es sei denn, der
+        Benutzer hat den ersten Dialog waehrend des Downloads geschlossen.
+        """
+        self._update_download_aktiv = False
+
+        if not res.get("erfolg"):
+            fehler = res.get("fehler", "Unbekannter Fehler")
+            self._log_append(f"Update-Download fehlgeschlagen: {fehler}")
+            if self._update_dlg is not None and self._update_dlg.winfo_exists():
+                self._update_status.configure(text=f"Fehler: {fehler}",
+                                              text_color=FARBE_FEHLER)
                 self._update_ja_button.configure(state="normal")
                 self._update_nein_button.configure(state="normal")
             return
 
-        self._log_append("Setup wird gestartet - SPICA wird beendet.")
-        self.after(BEENDEN_NACH_UPDATE_MS, self._beenden)
+        pfad = res["pfad"]
+        self._log_append(f"Update heruntergeladen und geprueft: {pfad.name}")
+
+        # Wenn der Benutzer den Dialog waehrend des Downloads geschlossen
+        # hat, nicht automatisch den zweiten Dialog oeffnen.
+        if self._update_abgebrochen:
+            self._log_append(
+                "Setup liegt bereit unter: " + str(pfad))
+            return
+
+        # Zweiten Dialog oeffnen: Setup jetzt starten?
+        self._update_setup_dialog_oeffnen(pfad)
 
     def _config_editor_oeffnen(self):
         """Oeffnet einen Dialog zum Bearbeiten der wichtigsten Config-Werte."""
@@ -844,27 +870,35 @@ class SpicaApp(ctk.CTk):
         dlg.grab_set()
 
         cfg = self.config
+        # (attr, label, default, typ) — typ: "float", "int", "bool", "float_opt"
+        # float_opt = float oder None (leer = aus)
         felder = [
-            ("kandidaten_max_mag_r", "Max. Magnitude (leer = aus)", "22.5"),
-            ("match_radius_arcsec", "Match-Radius Gaia/Bonus [arcsec]", "5.0"),
-            ("simbad_match_radius_arcsec", "Match-Radius SIMBAD [arcsec]", "15.0"),
-            ("ned_match_radius_arcsec", "Match-Radius NED [arcsec]", "15.0"),
-            ("min_detections", "Min. Detektionen (PS1)", "2"),
-            ("extended_schwelle", "Morphologie-Schwelle (PSF-Kron)", "0.05"),
-            ("variabilitaet_schwelle_mag", "Variabilitaets-Schwelle [mag]", "0.3"),
-            ("variabilitaet_min_epochen", "Min. Epochen fuer Variabilitaet", "5"),
-            ("farbe_gr_min", "Farbfenster g-r min", "-0.5"),
-            ("farbe_gr_max", "Farbfenster g-r max", "2.5"),
-            ("farbe_ri_min", "Farbfenster r-i min", "-0.5"),
-            ("farbe_ri_max", "Farbfenster r-i max", "2.0"),
-            ("worker_anzahl", "Parallele Worker", "4"),
-            ("anfragen_intervall_sekunden", "Anfragen-Intervall [s]", "1.0"),
-            ("pause_sekunden", "Pause zwischen Kacheln [s]", "3.0"),
-            ("update_auto_install_aktiv", "Auto-Update-Dialog (1=an, 0=aus)", "1"),
+            ("kandidaten_max_mag_r", "Max. Magnitude (leer = aus)", "22.5", "float_opt"),
+            ("match_radius_arcsec", "Match-Radius Gaia/Bonus [arcsec]", "5.0", "float"),
+            ("simbad_match_radius_arcsec", "Match-Radius SIMBAD [arcsec]", "15.0", "float"),
+            ("ned_match_radius_arcsec", "Match-Radius NED [arcsec]", "15.0", "float"),
+            ("min_detections", "Min. Detektionen (PS1)", "2", "int"),
+            ("extended_schwelle", "Morphologie-Schwelle (PSF-Kron)", "0.05", "float"),
+            ("variabilitaet_schwelle_mag", "Variabilitaets-Schwelle [mag]", "0.3", "float"),
+            ("variabilitaet_min_epochen", "Min. Epochen fuer Variabilitaet", "5", "int"),
+            ("farbe_gr_min", "Farbfenster g-r min", "-0.5", "float"),
+            ("farbe_gr_max", "Farbfenster g-r max", "2.5", "float"),
+            ("farbe_ri_min", "Farbfenster r-i min", "-0.5", "float"),
+            ("farbe_ri_max", "Farbfenster r-i max", "2.0", "float"),
+            ("worker_anzahl", "Parallele Worker", "4", "int"),
+            ("anfragen_intervall_sekunden", "Anfragen-Intervall [s]", "1.0", "float"),
+            ("pause_sekunden", "Pause zwischen Kacheln [s]", "3.0", "float"),
+            ("update_auto_install_aktiv", "Auto-Update-Dialog (1=an, 0=aus)", "1", "bool"),
+            ("helles_theme", "Helles Theme (1=an, 0=aus, nach Neustart)", "0", "bool"),
+            ("fdr_aktiv", "FDR-Korrektur (1=an, 0=aus)", "1", "bool"),
+            ("fdr_alpha", "FDR-Signifikanzniveau alpha", "0.05", "float"),
+            ("locus_schaetzung_aktiv", "Lokkus-Schaetzung pro Kachel (1=an, 0=aus)", "1", "bool"),
+            ("locus_min_sterne", "Min. Sterne fuer Lokkus-Schaetzung", "50", "int"),
+            ("validierung_score_schwelle", "Validierung: Score-Schwelle", "50.0", "float"),
         ]
 
         entries = {}
-        for i, (attr, label, default) in enumerate(felder):
+        for i, (attr, label, default, _typ) in enumerate(felder):
             ctk.CTkLabel(dlg, text=label, anchor="w").grid(
                 row=i, column=0, sticky="w", padx=20, pady=4)
             entry = ctk.CTkEntry(dlg, width=120)
@@ -874,22 +908,29 @@ class SpicaApp(ctk.CTk):
             entries[attr] = entry
 
         def speichern():
+            fehler = []
             for attr, entry in entries.items():
                 wert_str = entry.get().strip()
-                aktuell = getattr(cfg, attr)
+                label, typ = next((lbl, t) for a, lbl, _, t in felder if a == attr)
                 try:
-                    if wert_str == "":
+                    if wert_str == "" and typ == "float_opt":
                         neu = None
-                    elif isinstance(aktuell, bool):
+                    elif typ == "bool":
                         neu = wert_str.lower() in ("1", "true", "ja")
-                    elif isinstance(aktuell, int):
+                    elif typ == "int":
                         neu = int(wert_str)
-                    else:
+                    else:  # "float" oder "float_opt" mit Wert
                         neu = float(wert_str)
                     setattr(cfg, attr, neu)
                 except ValueError:
-                    pass  # Ungueltige Werte ignorieren
-            self.dashboard_status.configure(text="Konfiguration aktualisiert.")
+                    fehler.append(f"{label}: '{wert_str}' ist ungueltig")
+            if fehler:
+                self.dashboard_status.configure(
+                    text="Konfiguration: " + "; ".join(fehler),
+                    text_color=FARBE_FEHLER)
+                return  # Dialog offen lassen, Benutzer kann korrigieren
+            self.dashboard_status.configure(
+                text="Konfiguration aktualisiert.", text_color=FARBE_GRAU)
             dlg.destroy()
 
         btn_frame = ctk.CTkFrame(dlg, fg_color="transparent")
@@ -904,7 +945,7 @@ class SpicaApp(ctk.CTk):
     def _baue_scan(self):
         self.frame_scan = ctk.CTkFrame(self)
         self.frame_scan.grid_columnconfigure(0, weight=1)
-        self.frame_scan.grid_rowconfigure(3, weight=1)
+        self.frame_scan.grid_rowconfigure(4, weight=1)
 
         ctk.CTkLabel(self.frame_scan, text="Himmels-Scan",
                      font=ctk.CTkFont(size=24, weight="bold")).grid(
@@ -940,9 +981,22 @@ class SpicaApp(ctk.CTk):
                                         text_color=FARBE_GRAU)
         self.scan_status.grid(row=2, column=0, sticky="w", padx=8, pady=6)
 
+        # Log-Filter: Steuert welche Meldungen in der Scan-Logbox erscheinen
+        filter_frame = ctk.CTkFrame(self.frame_scan, fg_color="transparent")
+        filter_frame.grid(row=3, column=0, sticky="w", padx=8, pady=(4, 0))
+        ctk.CTkLabel(filter_frame, text="Log-Filter:", text_color=FARBE_GRAU).pack(
+            side="left", padx=(0, 6))
+        self.log_filter_option = ctk.CTkOptionMenu(
+            filter_frame, width=160,
+            values=["Alle Meldungen", "Nur Fehler", "Nur Warnungen", "Nur Kandidaten"],
+            command=lambda _wahl: self._log_anzeige_aktualisieren())
+        self.log_filter_option.set("Alle Meldungen")
+        self.log_filter_option.pack(side="left")
+        self._log_buffer: list[str] = []  # Alle Log-Zeilen fuer Filterung
+
         self.log_box = ctk.CTkTextbox(self.frame_scan, wrap="word",
                                       font=ctk.CTkFont(family="Consolas", size=12))
-        self.log_box.grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 8))
+        self.log_box.grid(row=4, column=0, sticky="nsew", padx=8, pady=(4, 8))
         self.log_box.configure(state="disabled")
 
     def _scan_start(self):
@@ -955,6 +1009,19 @@ class SpicaApp(ctk.CTk):
             worker = max(1, int(self.entry_worker.get() or 1))
         except ValueError:
             self.scan_status.configure(text="Ungueltige Eingabe.")
+            return
+        # Wertebereich validieren
+        if start < 0:
+            self.scan_status.configure(text="Start-Kachel muss >= 0 sein.",
+                                       text_color=FARBE_FEHLER)
+            return
+        if anzahl is not None and anzahl < 0:
+            self.scan_status.configure(text="Anzahl muss >= 0 sein (0 = alle).",
+                                       text_color=FARBE_FEHLER)
+            return
+        if nside < 1 or nside > 4096:
+            self.scan_status.configure(text="nside muss zwischen 1 und 4096 liegen.",
+                                       text_color=FARBE_FEHLER)
             return
         self.config.nside = nside
         self.config.worker_anzahl = worker
@@ -975,12 +1042,49 @@ class SpicaApp(ctk.CTk):
 
     def _log_append(self, zeile: str):
         # Scan-Tab und Dashboard-Live-Log gleichzeitig beschicken
-        scan_box = getattr(self, "log_box", None)
-        if scan_box is not None:
-            _textbox_append(scan_box, zeile)
+        self._log_buffer.append(zeile)
+        # Begrenzen, damit der Buffer nicht unbegrenzt waechst
+        if len(self._log_buffer) > 10000:
+            self._log_buffer = self._log_buffer[-5000:]
+        if self._log_passiert_filter(zeile):
+            scan_box = getattr(self, "log_box", None)
+            if scan_box is not None:
+                _textbox_append(scan_box, zeile)
         dashboard_box = getattr(self, "dashboard_log_box", None)
         if dashboard_box is not None:
             _textbox_append(dashboard_box, zeile, max_lines=5000)
+
+    def _log_passiert_filter(self, zeile: str) -> bool:
+        """Prueft ob eine Log-Zeile den aktuellen Filter passiert."""
+        filter_wahl = getattr(self, "log_filter_option", None)
+        if filter_wahl is None:
+            return True
+        wahl = filter_wahl.get()
+        if wahl == "Alle Meldungen":
+            return True
+        zeile_lower = zeile.lower()
+        if wahl == "Nur Fehler":
+            return "fehler" in zeile_lower or "error" in zeile_lower \
+                or "fehlgeschlagen" in zeile_lower or "traceback" in zeile_lower
+        if wahl == "Nur Warnungen":
+            return "warnung" in zeile_lower or "warning" in zeile_lower \
+                or "fehler" in zeile_lower
+        if wahl == "Nur Kandidaten":
+            return "kandidat" in zeile_lower
+        return True
+
+    def _log_anzeige_aktualisieren(self):
+        """Baut die Scan-Logbox nach Filter-Aenderung neu auf."""
+        scan_box = getattr(self, "log_box", None)
+        if scan_box is None:
+            return
+        scan_box.configure(state="normal")
+        scan_box.delete("1.0", "end")
+        for zeile in self._log_buffer:
+            if self._log_passiert_filter(zeile):
+                scan_box.insert("end", zeile + "\n")
+        scan_box.see("end")
+        scan_box.configure(state="disabled")
 
     # ---------------------------------------------------------- Kandidaten
 
@@ -1092,25 +1196,12 @@ class SpicaApp(ctk.CTk):
         listen_frame.grid_rowconfigure(0, weight=1)
         listen_frame.grid_columnconfigure(0, weight=1)
 
-        style = ttk.Style()
-        style.theme_use("clam")
-        dunkel = ctk.get_appearance_mode().lower() == "dark"
-        bg = "#242424" if dunkel else "#f0f0f0"
-        fg = "#e6e6e6" if dunkel else "#1a1a1a"
-        heading_bg = "#2f2f2f" if dunkel else "#e0e0e0"
-        heading_active = "#3a3a3a" if dunkel else "#d0d0d0"
-        sel_bg = "#1f6aa5"
-        sel_fg = "#ffffff"
-        style.configure("Treeview", background=bg, fieldbackground=bg,
-                        foreground=fg, rowheight=26, borderwidth=0)
-        style.map("Treeview", background=[("selected", sel_bg)],
-                  foreground=[("selected", sel_fg)])
-        style.configure("Treeview.Heading", background=heading_bg,
-                        foreground=fg, relief="flat")
-        style.map("Treeview.Heading", background=[("active", heading_active)])
+        self._treeview_style = ttk.Style()
+        self._treeview_style.theme_use("clam")
+        theme.treeview_stil_anwenden(self._treeview_style)
 
         spalten = ("obj_id", "ra", "dec", "mag", "typ", "grund", "status",
-                   "geprueft", "evidenz")
+                   "geprueft", "evidenz", "scandatum")
         self.baum = ttk.Treeview(listen_frame, columns=spalten,
                                  show="headings", selectmode="extended")
         self._spalten_titel = {}
@@ -1118,11 +1209,13 @@ class SpicaApp(ctk.CTk):
         self._sort_spalte: str | None = None
         self._sort_aufsteigend = True
         self._baum_letzte_breite = None
+        self._baum_resize_timer = None
+        self._baum_pending_breite = None
         for name, titel, breite in [
                 ("obj_id", "objID", 170), ("ra", "RA", 85), ("dec", "Dec", 85),
                 ("mag", "Mag", 55), ("typ", "Typ", 85), ("grund", "Grund", 150),
                 ("status", "Status", 80), ("geprueft", "Gepr. (S/G/N)", 90),
-                ("evidenz", "Evidenz", 60)]:
+                ("evidenz", "Evidenz", 60), ("scandatum", "Scandatum", 105)]:
             self._spalten_titel[name] = titel
             self._spalten_original_breiten[name] = breite
             self.baum.heading(name, text=titel,
@@ -1265,19 +1358,37 @@ class SpicaApp(ctk.CTk):
 
     def _baum_spalten_anpassen(self, event):
         """Verteilt die verfuegbare Listenbreite proportional auf die Spalten
-        (ttk-Spalten strecken von allein nicht mit)."""
-        if event.width <= 1 or event.width == self._baum_letzte_breite:
+        (ttk-Spalten strecken von allein nicht mit).
+
+        Entprellt via after(150), damit bei Fenster-Resize nicht bei jeder
+        Pixel-Aenderung alle Spalten neu gesetzt werden.
+        """
+        if event.width <= 1:
             return
-        self._baum_letzte_breite = event.width
+        self._baum_pending_breite = event.width
+        if self._baum_resize_timer is not None:
+            try:
+                self.after_cancel(self._baum_resize_timer)
+            except Exception:
+                pass
+        self._baum_resize_timer = self.after(150, self._baum_spalten_anwenden)
+
+    def _baum_spalten_anwenden(self):
+        """Wendet die Spaltenbreiten an (entprellt aus _baum_spalten_anpassen)."""
+        self._baum_resize_timer = None
+        breite = getattr(self, "_baum_pending_breite", None)
+        if breite is None or breite == self._baum_letzte_breite:
+            return
+        self._baum_letzte_breite = breite
         original = self._spalten_original_breiten
         summe = sum(original.values())
         if summe <= 0:
             return
         # kleiner Rand, damit die letzte Spalte nicht anschneidet; Rest notfalls
         # ueber die horizontale Scrollbar erreichbar
-        verfuegbar = max(160, event.width - 4)
-        for name, breite in original.items():
-            neu = max(40, round(breite * verfuegbar / summe))
+        verfuegbar = max(160, breite - 4)
+        for name, spaltenbreite in original.items():
+            neu = max(40, round(spaltenbreite * verfuegbar / summe))
             self.baum.column(name, width=neu)
 
     def _sortiere_nach(self, spalte: str):
@@ -1350,11 +1461,13 @@ class SpicaApp(ctk.CTk):
             if row["variabel"]:
                 typ += "+var"
             score, _komponenten = bewerte(row)
+            # Scandatum: erste_sichtung als "YYYY-MM-DD HH:MM:SS" -> Datum
+            scandatum = (row["erste_sichtung"] or "")[:10] or "-"
             self.baum.insert("", "end", iid=str(row["id"]), values=(
                 row["obj_id"], f"{row['ra']:.4f}", f"{row['dec']:.4f}",
                 f"{mag:.2f}" if mag is not None else "-",
                 typ, row["grund"] or "", row["mensch_status"] or "offen",
-                geprueft, f"{score:.0f}"))
+                geprueft, f"{score:.0f}", scandatum))
             self._kandidaten_map[str(row["id"])] = row
 
         # Auswahl wiederherstellen, soweit die IDs noch in der Liste sind
@@ -1387,6 +1500,10 @@ class SpicaApp(ctk.CTk):
         tns.configure(wraplength=breite)
 
     def _detail_anzeigen(self, row):
+        def _fmt(wert, stellen=2):
+            """Formatiert optionale Float-Werte, '-' bei None."""
+            return f"{wert:.{stellen}f}" if wert is not None else "-"
+
         flags = (f"SIMBAD: {'ok' if row['simbad_geprueft'] else 'OFFEN'}  "
                  f"Gaia: {'ok' if row['gaia_geprueft'] else 'OFFEN'}  "
                  f"NED: {'ok' if row['ned_geprueft'] else 'OFFEN'}\n"
@@ -1398,8 +1515,8 @@ class SpicaApp(ctk.CTk):
                  f"eROSITA: {'ok' if row['erosita_geprueft'] else 'OFFEN'}")
         text = (f"objID:    {row['obj_id']}\n"
                 f"RA/Dec:   {row['ra']:.5f} / {row['dec']:.5f}\n"
-                f"Mag g/r/i: {row['mag_g']} / {row['mag_r']} / {row['mag_i']}\n"
-                f"Farben:   g-r={row['farb_gr']}  r-i={row['farb_ri']}\n"
+                f"Mag g/r/i: {_fmt(row['mag_g'])} / {_fmt(row['mag_r'])} / {_fmt(row['mag_i'])}\n"
+                f"Farben:   g-r={_fmt(row['farb_gr'])}  r-i={_fmt(row['farb_ri'])}\n"
                 f"Typ:      {'ausgedehnt (Galaxie-Verdacht)' if row['erweitert'] else 'Punktquelle'}"
                 f"{'  VARIABEL (std=%.2f)' % row['var_std'] if row['variabel'] else ''}\n"
                 f"Grund:    {row['grund'] or '-'}\n"
@@ -1444,8 +1561,11 @@ class SpicaApp(ctk.CTk):
             # dann alte Referenz freigeben. Bei umgekehrter Reihenfolge wird
             # der alte CTkImage garbage-collected, waehrend das Label noch
             # darauf zeigt -> TclError: image "pyimageN" doesn't exist.
-            neu = ctk.CTkImage(
-                light_image=Image.open(pfad), size=(220, 220))
+            # Context-Manager stellt sicher, dass der File-Handle sofort
+            # geschlossen wird (img.copy() loest die Lazy-Load-Abhaengigkeit).
+            with Image.open(pfad) as img:
+                neu = ctk.CTkImage(
+                    light_image=img.copy(), size=(220, 220))
             self.cutout_label.configure(image=neu, text="")
             self._cutout_ref = neu
         else:
@@ -1504,6 +1624,7 @@ class SpicaApp(ctk.CTk):
         dlg.title(f"Review-Protokoll: {row['obj_id']}")
         dlg.geometry("540x620")
         dlg.transient(self)
+        dlg.grab_set()
 
         ctk.CTkLabel(dlg, text="Pruef-Checkliste",
                      font=ctk.CTkFont(size=14, weight="bold")).pack(
@@ -1652,11 +1773,10 @@ class SpicaApp(ctk.CTk):
                 mag = flux_zu_mag(flux)
 
                 fig, ax = plt.subplots(figsize=(8, 5), dpi=100)
-                fig.patch.set_facecolor("#1a1a1a")
-                ax.set_facecolor("#242424")
+                pf = theme.plot_farben()
+                fig.patch.set_facecolor(pf["figur"])
+                ax.set_facecolor(pf["achsen"])
 
-                farben = {"g": "#4ecdc4", "r": "#ff6b6b", "i": "#ffe66d",
-                          "z": "#a8e6cf", "y": "#dda0dd"}
                 for fid, band in FILTER_ID_BAND.items():
                     maske = (filter_id == fid) & np.isfinite(mag) & np.isfinite(obs_time)
                     if maske.sum() == 0:
@@ -1664,17 +1784,17 @@ class SpicaApp(ctk.CTk):
                     t = obs_time[maske]
                     m = mag[maske]
                     t_rel = t - t.min()
-                    ax.plot(t_rel, m, "o", color=farben.get(band, "white"),
+                    ax.plot(t_rel, m, "o", color=theme.bandfarbe(band),
                             label=f"{band} (n={maske.sum()})", markersize=4, alpha=0.8)
 
                 ax.invert_yaxis()
-                ax.set_xlabel("Zeit seit erster Beobachtung [Tage]", color="white")
-                ax.set_ylabel("Magnitude (AB)", color="white")
-                ax.set_title(f"Lichtkurve: {row['obj_id']}", color="white")
-                ax.tick_params(colors="white")
-                ax.legend(facecolor="#242424", labelcolor="white")
+                ax.set_xlabel("Zeit seit erster Beobachtung [Tage]", color=pf["schrift"])
+                ax.set_ylabel("Magnitude (AB)", color=pf["schrift"])
+                ax.set_title(f"Lichtkurve: {row['obj_id']}", color=pf["schrift"])
+                ax.tick_params(colors=pf["schrift"])
+                ax.legend(facecolor=pf["legende"], labelcolor=pf["schrift"])
                 for spine in ax.spines.values():
-                    spine.set_color("gray")
+                    spine.set_color(pf["spines"])
 
                 fig.savefig(pfad, facecolor=fig.get_facecolor())
                 self.log_queue.put(("log", f"Lichtkurve gespeichert: {pfad}"))
@@ -1723,22 +1843,23 @@ class SpicaApp(ctk.CTk):
 
                 wellenlaenge, flux, modell = ergebnis
                 fig, ax = plt.subplots(figsize=(10, 5), dpi=100)
-                fig.patch.set_facecolor("#1a1a1a")
-                ax.set_facecolor("#242424")
+                pf = theme.plot_farben()
+                fig.patch.set_facecolor(pf["figur"])
+                ax.set_facecolor(pf["achsen"])
 
-                ax.plot(wellenlaenge, flux, color="#4ecdc4", linewidth=0.5,
+                ax.plot(wellenlaenge, flux, color=pf["daten"], linewidth=0.5,
                         label="Flux")
                 if modell is not None:
-                    ax.plot(wellenlaenge, modell, color="#ff6b6b",
+                    ax.plot(wellenlaenge, modell, color=pf["modell"],
                             linewidth=1.0, label="Modell", alpha=0.8)
 
-                ax.set_xlabel("Wellenlaenge [Angstrom]", color="white")
-                ax.set_ylabel("Flux [10$^{-17}$ erg/s/cm$^2$/A]", color="white")
-                ax.set_title(f"SDSS Spektrum: {row['obj_id']}", color="white")
-                ax.tick_params(colors="white")
-                ax.legend(facecolor="#242424", labelcolor="white")
+                ax.set_xlabel("Wellenlaenge [Angstrom]", color=pf["schrift"])
+                ax.set_ylabel("Flux [10$^{-17}$ erg/s/cm$^2$/A]", color=pf["schrift"])
+                ax.set_title(f"SDSS Spektrum: {row['obj_id']}", color=pf["schrift"])
+                ax.tick_params(colors=pf["schrift"])
+                ax.legend(facecolor=pf["legende"], labelcolor=pf["schrift"])
                 for spine in ax.spines.values():
-                    spine.set_color("gray")
+                    spine.set_color(pf["spines"])
 
                 fig.savefig(pfad, facecolor=fig.get_facecolor())
                 self.log_queue.put(("log", f"Spektrum gespeichert: {pfad}"))
@@ -1976,67 +2097,90 @@ class SpicaApp(ctk.CTk):
             f"({ergebnis['observatorium']}) -> {ergebnis['ordner']}")
 
     def _farb_diagramm_zeigen(self):
-        rows = self.db.alle_kandidaten(nur_aktive=True)
-        if not rows:
-            return
-        try:
-            import matplotlib
-            matplotlib.use("Agg")
-            import matplotlib.pyplot as plt
-        except ImportError:
-            self._log_append("matplotlib nicht verfuegbar.")
-            return
-
-        gr = [r["farb_gr"] for r in rows if r["farb_gr"] is not None]
-        ri = [r["farb_ri"] for r in rows if r["farb_ri"] is not None]
-        if not gr or not ri:
-            self._log_append("Keine Farbdaten fuer Diagramm verfuegbar.")
-            return
-
-        # Nur Paare verwenden, bei denen beide Werte vorhanden sind
-        paare = [(r["farb_gr"], r["farb_ri"], r["mensch_status"])
-                 for r in rows
-                 if r["farb_gr"] is not None and r["farb_ri"] is not None]
-        if not paare:
-            return
-
-        fig, ax = plt.subplots(figsize=(6, 5), dpi=100)
-        fig.patch.set_facecolor("#1a1a1a")
-        ax.set_facecolor("#242424")
-
-        for status, color, label in [
-            ("offen", "#3b8ed0", "offen"),
-            ("interessant", FARBE_WARNUNG, "interessant"),
-            ("verworfen", FARBE_FEHLER, "verworfen"),
-        ]:
-            xs = [p[0] for p in paare if p[2] == status]
-            ys = [p[1] for p in paare if p[2] == status]
-            if xs:
-                ax.scatter(xs, ys, c=color, label=label, alpha=0.7, s=20)
-
-        # Stellares Fenster markieren
-        cfg = self.config
-        ax.axvline(cfg.farbe_gr_min, color="gray", linestyle="--", alpha=0.5)
-        ax.axvline(cfg.farbe_gr_max, color="gray", linestyle="--", alpha=0.5)
-        ax.axhline(cfg.farbe_ri_min, color="gray", linestyle="--", alpha=0.5)
-        ax.axhline(cfg.farbe_ri_max, color="gray", linestyle="--", alpha=0.5)
-
-        ax.set_xlabel("g - r", color="white")
-        ax.set_ylabel("r - i", color="white")
-        ax.set_title("Farb-Farb-Diagramm", color="white")
-        ax.tick_params(colors="white")
-        ax.legend(facecolor="#242424", labelcolor="white")
-        for spine in ax.spines.values():
-            spine.set_color("gray")
-
+        # Zieldatei im GUI-Thread waehlen (Tk-Dialoge duerfen nicht aus
+        # Worker-Threads aufgerufen werden).
         pfad = filedialog.asksaveasfilename(
             defaultextension=".png",
             filetypes=[("PNG", "*.png")],
             initialfile="spica_farb_diagramm.png")
-        if pfad:
+        if not pfad:
+            return
+
+        self._log_append("Farb-Diagramm wird erstellt ...")
+
+        def job():
+            db = Datenbank(self.config.datenbank_pfad)
+            try:
+                rows = db.alle_kandidaten(nur_aktive=True)
+            finally:
+                db.close()
+            if not rows:
+                return {"leer": True}
+
+            try:
+                import matplotlib
+                matplotlib.use("Agg")
+                import matplotlib.pyplot as plt
+            except ImportError:
+                return {"fehler": "matplotlib nicht verfuegbar."}
+
+            # Nur Paare verwenden, bei denen beide Werte vorhanden sind
+            paare = [(r["farb_gr"], r["farb_ri"], r["mensch_status"])
+                     for r in rows
+                     if r["farb_gr"] is not None and r["farb_ri"] is not None]
+            if not paare:
+                return {"fehler": "Keine Farbdaten fuer Diagramm verfuegbar."}
+
+            fig, ax = plt.subplots(figsize=(6, 5), dpi=100)
+            pf = theme.plot_farben()
+            fig.patch.set_facecolor(pf["figur"])
+            ax.set_facecolor(pf["achsen"])
+
+            for status, color, label in [
+                ("offen", pf["offen"], "offen"),
+                ("interessant", theme.farbe_aufloesen(FARBE_WARNUNG), "interessant"),
+                ("verworfen", theme.farbe_aufloesen(FARBE_FEHLER), "verworfen"),
+            ]:
+                xs = [p[0] for p in paare if p[2] == status]
+                ys = [p[1] for p in paare if p[2] == status]
+                if xs:
+                    ax.scatter(xs, ys, c=color, label=label, alpha=0.7, s=20)
+
+            # Stellares Fenster markieren
+            cfg = self.config
+            ax.axvline(cfg.farbe_gr_min, color=pf["spines"], linestyle="--", alpha=0.5)
+            ax.axvline(cfg.farbe_gr_max, color=pf["spines"], linestyle="--", alpha=0.5)
+            ax.axhline(cfg.farbe_ri_min, color=pf["spines"], linestyle="--", alpha=0.5)
+            ax.axhline(cfg.farbe_ri_max, color=pf["spines"], linestyle="--", alpha=0.5)
+
+            ax.set_xlabel("g - r", color=pf["schrift"])
+            ax.set_ylabel("r - i", color=pf["schrift"])
+            ax.set_title("Farb-Farb-Diagramm", color=pf["schrift"])
+            ax.tick_params(colors=pf["schrift"])
+            ax.legend(facecolor=pf["legende"], labelcolor=pf["schrift"])
+            for spine in ax.spines.values():
+                spine.set_color(pf["spines"])
+
             fig.savefig(pfad, facecolor=fig.get_facecolor())
-            self._log_append(f"Farb-Diagramm gespeichert: {pfad}")
-        plt.close(fig)
+            plt.close(fig)
+            return {"pfad": pfad, "n": len(paare)}
+
+        self._starte_hintergrundjob(job, "farb_diagramm_fertig")
+
+    def _msg_farb_diagramm_fertig(self, wert):
+        _context, status, ergebnis = wert
+        if status == "fehler":
+            self._log_append(f"Farb-Diagramm fehlgeschlagen: {ergebnis}")
+            return
+        if ergebnis.get("leer"):
+            self._log_append("Farb-Diagramm: keine Kandidaten vorhanden.")
+            return
+        if ergebnis.get("fehler"):
+            self._log_append(f"Farb-Diagramm: {ergebnis['fehler']}")
+            return
+        self._log_append(
+            f"Farb-Diagramm gespeichert: {ergebnis['pfad']} "
+            f"({ergebnis['n']} Datenpunkte)")
 
     # ------------------------------------------------------------ Worker
 
@@ -2046,19 +2190,28 @@ class SpicaApp(ctk.CTk):
         self._worker_fertig_callback = fertig_callback
 
         def run():
-            crawler = Crawler(self.config)  # im Worker-Thread erzeugen (SQLite!)
+            crawler = None
             handler = QueueHandler(self.log_queue)
             handler.setFormatter(logging.Formatter(
                 "%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
             logger = logging.getLogger("spica")
             logger.addHandler(handler)
             try:
+                # Crawler im Worker-Thread erzeugen (SQLite-Verbindungen
+                # sind thread-gebunden). Kann fehlschlagen (z.B. DB nicht
+                # erreichbar) - muss innerhalb try stehen, damit "fertig"
+                # trotzdem in die Queue kommt.
+                crawler = Crawler(self.config)
                 arbeitsfunktion(crawler)
             except Exception as e:
                 self.log_queue.put(("log", f"FEHLER: {e}"))
             finally:
                 logger.removeHandler(handler)
-                crawler.db.close()
+                if crawler is not None:
+                    try:
+                        crawler.db.close()
+                    except Exception:
+                        pass
                 self.log_queue.put(("fertig", None))
 
         self.worker = threading.Thread(target=run, daemon=True)
@@ -2102,9 +2255,12 @@ class SpicaApp(ctk.CTk):
             "update_fertig": self._msg_update_fertig,
             "update_fortschritt": self._msg_update_fortschritt,
             "update_download_fertig": self._msg_update_download_fertig,
+            "update_backup_fertig": self._msg_update_backup_fertig,
+            "db_restore_backup_fertig": self._msg_db_restore_backup_fertig,
             "backup_fertig": self._msg_backup_fertig,
             "export_fertig": self._msg_export_fertig,
             "followup_fertig": self._msg_followup_fertig,
+            "farb_diagramm_fertig": self._msg_farb_diagramm_fertig,
         }
 
     def _queue_polling(self):
@@ -2128,7 +2284,13 @@ class SpicaApp(ctk.CTk):
                 handler(wert)
             except Exception:
                 log.exception("Fehler beim Verarbeiten der Queue-Nachricht %r", art)
-        self.after(POLL_INTERVALL_MS, self._queue_polling)
+        # Nicht mehr reschedulen wenn das Fenster zerstoert wurde
+        if not self.winfo_exists():
+            return
+        try:
+            self.after(POLL_INTERVALL_MS, self._queue_polling)
+        except Exception:
+            pass  # Fenster wurde zwischen Check und after() zerstoert
 
     # --- Queue-Handler (laufen im GUI-Thread) ---------------------------------
 
@@ -2140,15 +2302,19 @@ class SpicaApp(ctk.CTk):
         self._aktualisiere_dashboard()
         if self._aktive_tab == "kandidaten":
             self._kandidaten_laden()
-        if self._worker_fertig_callback:
-            self._worker_fertig_callback()
+        callback = self._worker_fertig_callback
+        self._worker_fertig_callback = None  # nach Aufruf clearen (Doppeltakt-Schutz)
+        if callback:
+            callback()
 
     def _msg_cutout_fertig(self, wert):
         kandidat_id, status, ok = wert
         self.cutout_button.configure(state="normal", text="Cutout herunterladen")
         if status != "ok":
             ok = False
-        if ok and self.ausgewaehlter_kandidat is not None:
+        # Nur aktualisieren wenn der geprüfte Kandidat noch selektiert ist
+        if (ok and self.ausgewaehlter_kandidat is not None
+                and self.ausgewaehlter_kandidat["id"] == kandidat_id):
             frisch = self.db.kandidat_nach_id(kandidat_id)
             if frisch is not None:
                 self.ausgewaehlter_kandidat = frisch
@@ -2159,26 +2325,31 @@ class SpicaApp(ctk.CTk):
     def _msg_var_fertig(self, wert):
         kandidat_id, status, ergebnis = wert
         self.var_button.configure(state="normal", text="Variabilitaet pruefen")
+        # UI nur aktualisieren wenn der geprüfte Kandidat noch selektiert ist
+        # (Race-Condition-Schutz)
+        wenn_selektiert = (self.ausgewaehlter_kandidat is not None
+                           and self.ausgewaehlter_kandidat["id"] == kandidat_id)
         if status == "fehler":
-            self.var_ergebnis.configure(text=f"Fehler: {ergebnis}")
+            if wenn_selektiert:
+                self.var_ergebnis.configure(text=f"Fehler: {ergebnis}")
             return
+        if not wenn_selektiert:
+            return  # Ergebnis wird nicht angezeigt, Kandidat nicht mehr selektiert
         baender = ergebnis.get("baender", {})
         details = "  ".join(
             f"{b}: n={d['n']} std={d['std']:.2f}"
             for b, d in baender.items())
         urteil = ("VARIABEL" if ergebnis.get("variabel")
                   else "nicht variabel")
-        self.var_ergebnis.configure(
-            text=f"{urteil} (max std={ergebnis.get('max_std', 0):.2f} mag)\n"
-                 f"Epochen: {ergebnis.get('n_epochen', 0)}, "
-                 f"Zeitraum: {ergebnis.get('zeitraum_tage', 0):.0f} d\n{details}")
-        if self.ausgewaehlter_kandidat is not None:
-            frisch = self.db.kandidat_nach_id(kandidat_id)
-            if frisch is not None:
-                self.ausgewaehlter_kandidat = frisch
-                anzeige_text = self.var_ergebnis.cget("text")
-                self._detail_anzeigen(frisch)
-                self.var_ergebnis.configure(text=anzeige_text)
+        ergebnis_text = (
+            f"{urteil} (max std={ergebnis.get('max_std', 0):.2f} mag)\n"
+            f"Epochen: {ergebnis.get('n_epochen', 0)}, "
+            f"Zeitraum: {ergebnis.get('zeitraum_tage', 0):.0f} d\n{details}")
+        frisch = self.db.kandidat_nach_id(kandidat_id)
+        if frisch is not None:
+            self.ausgewaehlter_kandidat = frisch
+            self._detail_anzeigen(frisch)
+        self.var_ergebnis.configure(text=ergebnis_text)
 
     def _online_text_zeigen(self, text: str):
         """Schreibt Text in die Online-Info-Box (danach wieder read-only)."""
@@ -2190,18 +2361,25 @@ class SpicaApp(ctk.CTk):
     def _msg_online_fertig(self, wert):
         kandidat_id, status, ergebnis = wert
         self.online_button.configure(state="normal", text="Online-Info abrufen")
+        # UI nur aktualisieren wenn der geprüfte Kandidat noch selektiert ist
+        # (Race-Condition-Schutz)
+        wenn_selektiert = (self.ausgewaehlter_kandidat is not None
+                           and self.ausgewaehlter_kandidat["id"] == kandidat_id)
         if status == "fehler":
-            self._online_text_zeigen(f"Fehler: {ergebnis}")
+            if wenn_selektiert:
+                self._online_text_zeigen(f"Fehler: {ergebnis}")
             return
+        # DB-Update immer (Datenpersistenz, unabhaengig von der Auswahl)
         self.db.online_info_setzen(
             kandidat_id, ergebnis["text"],
             pm_ra=ergebnis.get("pm_ra"),
             pm_dec=ergebnis.get("pm_dec"))
+        if not wenn_selektiert:
+            return  # UI nicht aktualisieren, Kandidat nicht mehr selektiert
         self._online_text_zeigen(ergebnis["text"])
-        if self.ausgewaehlter_kandidat is not None:
-            frisch = self.db.kandidat_nach_id(kandidat_id)
-            if frisch is not None:
-                self.ausgewaehlter_kandidat = frisch
+        frisch = self.db.kandidat_nach_id(kandidat_id)
+        if frisch is not None:
+            self.ausgewaehlter_kandidat = frisch
 
     def _msg_tns_fertig(self, wert):
         kandidat_id, status, ergebnis = wert
@@ -2209,17 +2387,24 @@ class SpicaApp(ctk.CTk):
         if status == "fehler":
             # Nicht als "geprueft" verbuchen - ein spaeterer Versuch darf
             # wieder laufen, statt ein Fehlschlag als "kein Treffer" zu gelten.
-            self.tns_ergebnis.configure(text="TNS: Abfrage fehlgeschlagen",
-                                        text_color=FARBE_FEHLER)
+            # UI nur aktualisieren wenn der Kandidat noch selektiert ist.
+            if (self.ausgewaehlter_kandidat is not None
+                    and self.ausgewaehlter_kandidat["id"] == kandidat_id):
+                self.tns_ergebnis.configure(text="TNS: Abfrage fehlgeschlagen",
+                                            text_color=FARBE_FEHLER)
             return
         name, gefunden = ergebnis
         self.db.tns_setzen(kandidat_id, name if gefunden else "")
-        if gefunden:
-            self.tns_ergebnis.configure(
-                text=f"TNS: {name} bekannt", text_color=FARBE_WARNUNG)
-        else:
-            self.tns_ergebnis.configure(
-                text="TNS: kein Treffer", text_color=FARBE_GRAU)
+        # UI nur aktualisieren wenn der geprüfte Kandidat noch selektiert ist
+        # (Race-Condition-Schutz, wie in _msg_var_fertig/_msg_online_fertig)
+        if (self.ausgewaehlter_kandidat is not None
+                and self.ausgewaehlter_kandidat["id"] == kandidat_id):
+            if gefunden:
+                self.tns_ergebnis.configure(
+                    text=f"TNS: {name} bekannt", text_color=FARBE_WARNUNG)
+            else:
+                self.tns_ergebnis.configure(
+                    text="TNS: kein Treffer", text_color=FARBE_GRAU)
 
     def _msg_lightcurve_fertig(self, _wert):
         self.lightcurve_button.configure(state="normal", text="Lichtkurve plotten")
@@ -2252,7 +2437,9 @@ class SpicaApp(ctk.CTk):
     def _msg_update_fortschritt(self, wert):
         geladen, gesamt = wert
         if (self._update_dlg is not None
-                and self._update_dlg.winfo_exists()):
+                and self._update_dlg.winfo_exists()
+                and hasattr(self, "_update_fortschritt")
+                and self._update_fortschritt.winfo_exists()):
             anteil = geladen / gesamt if gesamt else 0.0
             self._update_fortschritt.set(min(1.0, anteil))
             self._update_status.configure(
@@ -2318,7 +2505,8 @@ class SpicaApp(ctk.CTk):
 
 
 def main():
-    ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
+    # Das Theme (hell/dunkel) wendet SpicaApp vor dem Widget-Bau an,
+    # siehe __init__ (Config + gespeicherter Fensterzustand).
     app = SpicaApp()
     app.mainloop()

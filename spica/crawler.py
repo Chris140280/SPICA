@@ -67,6 +67,9 @@ from .filters import erweiterungs_maske, farb_indizes, farb_auffaellig
 from .katalogversionen import registriere_versionen
 from .cutouts import CutoutDownloader
 from .variability import analysiere_objekt
+from .signifikanz import farb_signifikanz
+from .locus import schaetze_locus, locus_aus_db_zeile
+from .fdr import q_werte_aktualisieren
 from .tapmatch import TapAbgleich, GaiaTapUpload
 from .alertstreams import aktivitaet_pruefen
 
@@ -358,6 +361,22 @@ class Crawler:
         if ps is None:
             return STATUS_FERTIG
 
+        # Phase 2b: stellarer Lokkus der Kachel (datengeschaetzt, DB-Cache).
+        # Fallback auf die Config-Parameter (locus=None), wenn keine
+        # Schaetzung moeglich ist (zu wenige Sterne, deaktiviert).
+        locus = None
+        if cfg.locus_schaetzung_aktiv:
+            cached = self.db.locus_laden(pixel_id, cfg.nside)
+            if cached is not None:
+                locus = locus_aus_db_zeile(cached)
+            else:
+                locus = schaetze_locus(ps, cfg)
+                if locus is not None:
+                    self.db.locus_speichern(pixel_id, cfg.nside, locus)
+                    log.info("Kachel %d: stellarer Lokkus aus %d Sternen "
+                             "geschaetzt (g-r=%.3f, r-i=%.3f).",
+                             pixel_id, locus["n"], locus["gr"], locus["ri"])
+
         # Phase 3: Referenzkataloge abfragen und Verfuegbarkeit pruefen.
         #    Optional parallel pro Kachel; das pro-Host-Rate-Limit
         #    serialisiert Anfragen an denselben Archiv-Host.
@@ -527,6 +546,15 @@ class Crawler:
             for i in range(len(kandidaten))
         ]
         neu, bestehend = self.db.kandidat_einfuegen_batch(eintraege)
+
+        # 7a. Farb-Signifikanz gegen den Kachel-Lokkus (bzw. Config-Fallback)
+        #     speichern - Grundlage fuer die FDR-Korrektur (spica/fdr.py)
+        #     und den Evidenz-Score (spica/evidenz.py).
+        farb_eintraege = []
+        for i in range(len(kandidaten)):
+            d, p = farb_signifikanz(g_r_k[i], r_i_k[i], cfg, locus=locus)
+            farb_eintraege.append((obj_ids[i], _or_none(d), _or_none(p)))
+        self.db.farb_signifikanz_setzen_batch(farb_eintraege)
 
         # 7b. Zusatzpruefungen: PS1-Qualitaetsflags / Multi-Filter (optional,
         #     Default aus - das Scan-Verhalten bleibt unveraendert)
@@ -743,6 +771,21 @@ class Crawler:
                 log.exception("Fehler bei Kachel %d: %s", pixel_id, e)
                 self.db.markiere_kachel(pixel_id, cfg.nside, STATUS_FEHLER, str(e)[:500])
             time.sleep(cfg.pause_sekunden)
+        self._fdr_nach_scan()
+
+    def _fdr_nach_scan(self):
+        """Aktualisiert die FDR-q-Werte nach einem Scan-Lauf (wenn aktiv).
+
+        Fehler werden nur protokolliert - der Scan selbst ist davon
+        unberuehrt; die q-Werte koennen jederzeit per CLI `fdr` nachgezogen
+        werden.
+        """
+        if not self.config.fdr_aktiv:
+            return
+        try:
+            q_werte_aktualisieren(self.db, self.config)
+        except Exception as e:
+            log.warning("FDR-Aktualisierung fehlgeschlagen: %s", e)
 
     def scan_parallel(self, start: int = 0, anzahl: int | None = None,
                       stop_event=None, worker_anzahl: int | None = None):
@@ -817,6 +860,7 @@ class Crawler:
                 c.db.close()
             except Exception:
                 pass
+        self._fdr_nach_scan()
 
     # --- Nachpruefung offener Kandidaten ------------------------------------
 
@@ -931,10 +975,16 @@ class Crawler:
             analysiere_objekt, self.panstarrs, row["obj_id"],
             row["ra"], row["dec"], self.config)
         registriere_versionen(self.db, ["panstarrs"])
+        var_p = _or_none(ergebnis.get("var_p"))
         if ergebnis.get("variabel"):
             self.db.variabel_setzen(kandidat_id, ergebnis["max_std"],
                                     chi2=ergebnis.get("var_chi2"),
-                                    stetson=ergebnis.get("var_stetson"))
+                                    stetson=ergebnis.get("var_stetson"),
+                                    p=var_p)
+        elif var_p is not None:
+            # Auch nicht-variable Kandidaten gehoeren zur FDR-Familie
+            # der Variabilitaets-Tests - ihr p-Wert wird mitgespeichert.
+            self.db.var_p_setzen(kandidat_id, var_p)
         return ergebnis
 
     # --- Fremdsurvey-Gegenpruefung (unabhaengige Kataloge) -----------------

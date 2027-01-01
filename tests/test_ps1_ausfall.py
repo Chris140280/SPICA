@@ -32,6 +32,11 @@ def _cfg(tmp_path, **kwargs):
     cfg.anfragen_intervall_sekunden = 0.0
     cfg.pause_sekunden = 0.0
     cfg.ps1_ausfall_schwelle = 2
+    # Polkappe auf 88° setzen, damit die Test-Kacheln 12-14 (dec ~87.8)
+    # ausserhalb des Filters liegen. Der Produktiv-Default ist seit der
+    # Datenqualitaets-Analyse 75.0 (siehe config.py), die Tests wurden
+    # damals fuer 88.0 geschrieben.
+    cfg.max_dec = 88.0
     for k, v in kwargs.items():
         setattr(cfg, k, v)
     return cfg

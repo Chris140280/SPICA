@@ -102,19 +102,27 @@ def mahalanobis_distanz(x, y, mittel: tuple[float, float],
     return float(np.sqrt(q))
 
 
-def farb_signifikanz(farb_gr: float, farb_ri: float, config) -> tuple[float, float]:
+def farb_signifikanz(farb_gr: float, farb_ri: float, config,
+                     locus: dict | None = None) -> tuple[float, float]:
     """(Mahalanobis-Distanz, p-Wert) der Farben gegen den stellaren Lokkus.
 
-    Die Lokkus-Parameter kommen aus der Config (farbe_locus_*); d² ist bei
-    2 freien Graden chi²-verteilt, der p-Wert ist die Ueberschreitungs-
-    wahrscheinlichkeit der Lokkus-Hypothese.
+    Die Lokkus-Parameter kommen standardmaessig aus der Config
+    (farbe_locus_*); ueber `locus` kann ein datengeschaetzter Kachel-Lokkus
+    uebergeben werden (Dict mit Schluesseln "gr", "ri", "kov" als 2x2-
+    Matrix, siehe spica/locus.py). d² ist bei 2 freien Graden chi²-verteilt,
+    der p-Wert ist die Ueberschreitungswahrscheinlichkeit der Lokkus-
+    Hypothese.
     """
-    kov = np.array([
-        [config.farbe_locus_kov_gr_gr, config.farbe_locus_kov_gr_ri],
-        [config.farbe_locus_kov_gr_ri, config.farbe_locus_kov_ri_ri],
-    ])
-    d = mahalanobis_distanz(farb_gr, farb_ri,
-                            (config.farbe_locus_gr, config.farbe_locus_ri), kov)
+    if locus is None:
+        mittel = (config.farbe_locus_gr, config.farbe_locus_ri)
+        kov = np.array([
+            [config.farbe_locus_kov_gr_gr, config.farbe_locus_kov_gr_ri],
+            [config.farbe_locus_kov_gr_ri, config.farbe_locus_kov_ri_ri],
+        ])
+    else:
+        mittel = (locus["gr"], locus["ri"])
+        kov = np.asarray(locus["kov"], dtype=float)
+    d = mahalanobis_distanz(farb_gr, farb_ri, mittel, kov)
     if not np.isfinite(d):
         return float("nan"), float("nan")
     return d, float(chi2_vert.sf(d * d, 2))

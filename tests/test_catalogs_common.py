@@ -13,12 +13,10 @@ import spica.catalogs.common as common
 from spica.catalogs.common import spalte_als_floats, skycoord_aus_spalten
 
 
-@pytest.fixture(autouse=True)
-def _warnset_leeren():
-    """Der Warn-Deduplikations-Set ist modulglobal - pro Test zuruecksetzen."""
-    common._GEWARNTE_SPALTEN.clear()
-    yield
-    common._GEWARNTE_SPALTEN.clear()
+# Hinweis: Die fruehere Fixture _warnset_leeren() ist entfaellt. Die
+# Warn-Deduplizierung laeuft seit der Umstellung auf _spica_gewarnte_einheiten
+# pro Spaltenobjekt (siehe common.py:_warne_ohne_einheit). Da jeder Test
+# frische Column-Objekte erzeugt, ist kein manuelles Zuruecksetzen noetig.
 
 
 def _votable_tabelle(ra_unit: str, ra_werte=(1.0, 2.0), dec_werte=(-0.5, 20.0)) -> Table:
@@ -109,9 +107,16 @@ def test_votable_ra_in_stunden_wird_zu_deg_konvertiert():
 
 
 def test_zeit_minuten_zu_deg():
-    """Auch andere Zeit-Einheiten (min, s) werden als hourangle behandelt."""
+    """Nur u.hour wird als hourangle behandelt, nicht u.min/u.s/u.day.
+
+    Intentionale Aenderung in common.py:_als_zielwerte: Andere Zeiteinheiten
+    wuerden sonst still um Faktor 15 falsch skaliert (1 min = 15 deg waere
+    astronomisch Unsinn). Sie muessen als UnitConversionError durchgereicht
+    werden, damit der Aufrufer das Problem sieht.
+    """
     col = Column([1.0, 2.0], unit=u.min)
-    assert np.allclose(spalte_als_floats(col, u.deg), [0.25, 0.5])
+    with pytest.raises(u.UnitConversionError):
+        spalte_als_floats(col, u.deg)
 
 
 def test_votable_mit_deg_bleibt_unveraendert():
@@ -142,15 +147,18 @@ def test_fehlende_einheit_warnt_einmal_pro_spalte(caplog):
     assert np.allclose(sc.ra.deg, [1.0, 2.0])
 
 
-def test_spalte_als_floats_ohne_einheit_warnt_nicht(caplog):
-    """Die Warnung ist auf skycoord_aus_spalten beschränkt: direkte Aufrufe
-    (z. B. Pan-STARRS-Photometrie oder DB-Spalten) bleiben stumm."""
+def test_spalte_als_floats_ohne_einheit_warnt(caplog):
+    """Die Warnung erfolgt jetzt direkt in spalte_als_floats (nicht mehr nur
+    in skycoord_aus_spalten), damit auch direkte Aufrufe mit ziel_einheit
+    (z. B. crawler.py, tycho.py) abgedeckt sind. Intentionale Aenderung."""
     col = Column([1.0, 2.0])
     col.name = "photometrie_ohne_einheit"
     with caplog.at_level(logging.WARNING, logger="spica"):
         erg = spalte_als_floats(col, u.deg)
     assert np.allclose(erg, [1.0, 2.0])
-    assert _warnungen(caplog) == []
+    warnungen = _warnungen(caplog)
+    assert len(warnungen) == 1
+    assert "photometrie_ohne_einheit" in warnungen[0].getMessage()
 
 
 def test_ohne_ziel_einheit_weder_konversion_noch_warnung(caplog):

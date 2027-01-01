@@ -64,7 +64,14 @@ Alle Daten liegen lokal: Datenbank, Cutouts, Reports und Logs im Benutzerverzeic
 - Wählen Sie einen Eintrag aus: rechts erscheinen Details, links die Aktionsbuttons (Cutout, Online-Info, Variabilität u. a.).
 
 ## Dashboard
-- Der Reiter „Dashboard" zeigt die Gesamtstatistik, das Live-Log und die Scan-Animation des Himmels.""",
+- Der Reiter „Dashboard" zeigt die Gesamtstatistik und das Live-Log aller Aufgaben.
+
+## Thema wechseln (hell/dunkel)
+- Unten in der Sidebar liegt der Button „Theme: Dunkel"/„Theme: Hell".
+- Ein Klick schaltet zwischen dunklem und hellem Farbschema um; Schrift- und
+  Hintergrundfarben (auch Listen, Handbuch und Diagramme) passen sich automatisch
+  für optimale Lesbarkeit an. Die Wahl wird gespeichert und beim nächsten Start
+  wiederhergestellt.""",
     },
     {
         "id": "dashboard",
@@ -84,16 +91,8 @@ Alle Daten liegen lokal: Datenbank, Cutouts, Reports und Logs im Benutzerverzeic
 - Backup erstellen / DB wiederherstellen: siehe Kapitel 10.
 - Verify-Limit + „SIMBAD-Nachprüfung starten": Prüft offene Kandidaten gegen SIMBAD nach.
 
-## Live-Log (links)
-Terminal-Ansicht aller Aufgaben: Scan-Fortschritt, Warnungen und Fehler erscheinen hier in Echtzeit.
-
-## Scan-Animation (rechts)
-Himmelskarte aller HEALPix-Kacheln (RA 0–360°, DEC +90 bis −90°):
-- Grün = fertig gescannt, Rot = Fehler, Braun = Referenzkatalog nicht erreichbar.
-- Grau = übersprungen oder außerhalb des PS1-Fußabdrucks, Dunkelblau = noch offen.
-- Orange Marker (pulsierend) = Kacheln mit aktiven Kandidaten.
-- Die PS1-Fußabdruck-Grenze (DEC > −30°) und ein RA/Dec-Gitter (alle 30°) sind eingezeichnet.
-- Während ein Scan läuft, zieht ein Radar-Sweep über die Karte. Die Status werden alle 2 Sekunden aus der Datenbank nachgeladen.""",
+## Live-Log
+Terminal-Ansicht aller Aufgaben über die volle Breite: Scan-Fortschritt, Warnungen und Fehler erscheinen hier in Echtzeit.""",
     },
     {
         "id": "scan",
@@ -109,11 +108,12 @@ Himmelskarte aller HEALPix-Kacheln (RA 0–360°, DEC +90 bis −90°):
 ## Regions-Filter (werden vor dem Dispatch angewendet)
 - PS1-Fußabdruck: Nur Deklination > −30° (PS1 deckt den Südhimmel nicht ab).
 - Galaktische Breite: Kacheln nahe der Milchstraßenebene können übersprungen werden (Sternendichte; Config min_galactic_lat, Standard aus).
-- Polkappe: Kacheln über DEC 88° werden übersprungen (Config max_dec) — dort viel Datenmenge bei geringem Ertrag.
+- Polkappe: Kacheln über DEC 75° werden übersprungen (Config max_dec) — dort viel Datenmenge bei geringerem Ertrag und schlechterer Astrometrie (hohe Airmass).
 
 ## Scan-Plan und Fortschritt
 - Der Scan-Plan loggt: zu bearbeiten / gefiltert / bereits erledigt / pausiert (Backoff).
 - „Stop" bricht nach der aktuellen Kachel ab; begonnene Kacheln werden zu Ende bearbeitet.
+- Über dem Log lässt sich die Anzeige filtern: alle Meldungen / nur Fehler / nur Warnungen / nur Kandidaten.
 
 ## Fehlerverhalten
 - Fehlgeschlagene Kacheln werden als FEHLER markiert und nach einem Backoff automatisch erneut versucht (1 h, verdoppelnd bis 7 Tage).
@@ -130,6 +130,7 @@ Himmelskarte aller HEALPix-Kacheln (RA 0–360°, DEC +90 bis −90°):
 - Status-Filter: alle / offen / interessant.
 - Max. Mag: Helligkeitsgrenze für die Listenansicht.
 - Limit: Maximale Zahl angezeigter Einträge.
+- Spalten: objID, RA/Dec, Magnitude, Typ, Grund, Status, Prüf-Flags (S/G/N), Evidenz-Score und **Scandatum** (Datum der ersten Sichtung des Kandidaten). Ein Klick auf einen Spaltenkopf sortiert die Liste.
 
 ## Detailansicht (rechts)
 - Positionsdaten, Helligkeiten (g/r/i), Farben, Morphologie und Prüfflags der Kataloge.
@@ -152,16 +153,16 @@ Mehrere Kandidaten lassen sich in der Liste markieren und gemeinsam bewerten."""
         "titel": "6. Katalogabgleich",
         "text": """Die Kandidatenerkennung basiert auf dem Abgleich mit Referenzkatalogen.
 
-## Limit-Kataloge (Pflicht)
-- SIMBAD: Objektnomenklatur und Klassifikationen (Mirror-Failover, siehe Kapitel 13).
-- Gaia DR3: Positionen, Eigenbewegungen, Helligkeiten, DSC-Klassifikatoren (Stern/Galaxie/Quasar).
-- NED: Extragalaktische Objekte.
-Ein Objekt gilt nur als „Kataloglücke", wenn es HELLER als die Vollständigkeitsgrenze des jeweiligen Katalogs ist — sonst wäre das Fehlen keine Auffälligkeit.
+## Limit-Katalog (Pflicht)
+- Gaia DR3 ist der EINZIGE Limit-Katalog: Positionen, Eigenbewegungen, Helligkeiten, DSC-Klassifikatoren (Stern/Galaxie/Quasar).
+- Ein Objekt gilt nur als „Kataloglücke", wenn es HELLER als Gaias Vollständigkeitsgrenze ist (Config katalog_limits, Standard 20 mag) — sonst wäre das Fehlen keine Auffälligkeit.
+- SIMBAD und NED sind KEINE vollständigen Durchmusterungen und zählen daher nicht als Limit-Kataloge (sie erzeugten sonst massenhaft Fehlalarme).
 
-## Bonus-Kataloge (Treffer verwirft den Kandidaten)
-- AllWISE und 2MASS (Infrarot), SDSS (optisch), eROSITA DR1 (Röntgen, Standard an).
+## Bonus-Kataloge (Treffer verwirft den Kandidaten, Fehlen zählt nicht)
+- SIMBAD (Objektnomenklatur und Klassifikationen, Mirror-Failover, siehe Kapitel 13) und NED (extragalaktische Objekte).
+- AllWISE und 2MASS (Infrarot), SDSS (optisch), eROSITA DR1 (Röntgen) und NVSS (Radio, 1,4 GHz) — standardmäßig an.
 - CatWISE2020 und VLASS (Radio) sind standardmäßig aus und können in der Config aktiviert werden.
-- Tycho-2 kann lokal aus einer Datei abgefragt werden (Config nutze_tycho_lokal, benötigt tycho_pfad).
+- Tycho-2 wird standardmäßig lokal aus einer mitgelieferten Datei abgefragt (Config nutze_tycho_lokal, Pfad tycho_pfad) — ganz ohne Netz.
 
 ## Weitere Prüfungen
 - SkyBoT: Sucht nach bekannten Kleinplaneten in der Position (verwirft Kandidaten).
@@ -289,10 +290,18 @@ Ein Objekt gilt nur als „Kataloglücke", wenn es HELLER als die Vollständigke
 - anfragen_intervall_sekunden: Pause zwischen Anfragen pro Host (Standard 1,0 s).
 - pause_sekunden: Pause zwischen Kacheln.
 - retry_versuche / retry_min/max_sekunden: Wiederholverhalten bei Netzfehlern.
-- max_dec: Polkappen-Grenze (Standard 88°), min_galactic_lat: Milchstraßenfilter (Standard aus), dec_min_panstarrs: Fußabdruck (−30°).
+- max_dec: Polkappen-Grenze (Standard 75°), min_galactic_lat: Milchstraßenfilter (Standard aus), dec_min_panstarrs: Fußabdruck (−30°).
 
 ## Kataloge ein/aus
-- nutze_allwise, nutze_twomass, nutze_sdss, nutze_erosita (Standard an); nutze_catwise, nutze_vlass, nutze_tycho_lokal, nutze_alertstreams (Standard aus).
+- nutze_allwise, nutze_twomass, nutze_sdss, nutze_erosita, nutze_nvss, nutze_tycho_lokal (Standard an); nutze_catwise, nutze_vlass, nutze_alertstreams (Standard aus).
+
+## Wissenschaftliche Prüfung (siehe Kapitel 14)
+- fdr_aktiv / fdr_alpha: Multiple-Testing-Korrektur der Signifikanzen (Standard an, alpha 0,05).
+- locus_schaetzung_aktiv / locus_min_sterne: datengeschätzter stellarer Lokkus pro Kachel (Standard an, min. 50 Sterne).
+- variabilitaet_signifikanz_aktiv: Signifikanztests zur Variabilitätsentscheidung (Standard aus).
+
+## Erscheinung
+- helles_theme: helles Farbschema statt Dark Mode (Standard aus); zur Laufzeit über den Theme-Button in der Sidebar umschaltbar.
 
 ## Resilienz
 - ps1_ausfall_schwelle / ps1_wiederholung_sekunden: Totalausfall-Erkennung des PS1-Katalogs.
@@ -327,6 +336,35 @@ Ein Objekt gilt nur als „Kataloglücke", wenn es HELLER als die Vollständigke
 
 ## Log-Datei
 - Das vollständige Log liegt im Benutzerverzeichnis (%LOCALAPPDATA%\\SPICA\\data) und hilft bei der Analyse.""",
+    },
+    {
+        "id": "wissenschaft",
+        "titel": "14. Wissenschaftliche Prüfung",
+        "text": """SPICA bewertet Kandidaten mit nachvollziehbaren, versionierten Methoden — keine Black-Box.
+
+## Evidenz-Score
+- Jeder Kandidat erhält einen transparenten Score (0–100) aus Einzelkomponenten mit Punkten und Begründung (Kataloglücken, Farb-Auffälligkeit, Gaia-Konflikt, Variabilität, Abzüge für bekannte Erklärungen).
+- Der Score ist eine Priorisierungshilfe, kein Entdeckungsbeweis; das menschliche Review-Urteil fliesst bewusst nicht ein.
+- Änderungen an Gewichten oder Logik erhöhen die Score-Version (Export-Spalte Evidenz_Version), damit Scores vergleichbar bleiben.
+
+## Multiple-Testing-Korrektur (FDR)
+- Bei hunderten geprüften Objekten würden ungekorrigte p-Werte zu Zufallstreffern führen. SPICA korrigiert die p-Werte der Farb- und Variabilitäts-Tests deshalb nach Benjamini-Hochberg auf q-Werte (False Discovery Rate).
+- Die Korrektur läuft automatisch nach jedem Scan über alle aktiven Kandidaten; q >= 0,05 (Config fdr_alpha) gilt als nicht mehr signifikant und wird im Evidenz-Score abgewertet — mit Begründung in den Score-Details.
+- Manuell nachziehbar mit dem CLI-Befehl „fdr“; die q-Werte stehen in den Export-Spalten Farb_q_FDR und Var_q_FDR.
+
+## Datengeschätzter stellarer Lokkus
+- Statt eines festen Farb-Lokkus schätzt SPICA Zentrum und Streuung der stellaren Hauptsequenz in der (g−r, r−i)-Ebene aus den PS1-Punktquellen der jeweiligen Himmelskachel selbst (Median, robust gegen Ausreisser via Sigma-Clipping).
+- Die Schätzung wird pro Kachel in der Datenbank gecacht; bei zu wenigen geeigneten Sternen (Config locus_min_sterne, Standard 50) gilt der konfigurierte Fallback-Lokkus.
+- Die Mahalanobis-Distanz zum Lokkus und ihr p-Wert werden pro Kandidat gespeichert (Export-Spalten Farb_Distanz_Sigma, Farb_p).
+
+## Validierung gegen den Referenzdatensatz
+- Alle von Ihnen bewerteten Kandidaten („interessant“/„verworfen“) bilden einen annotierten Referenzdatensatz.
+- Der CLI-Befehl „validierung“ rechnet den Evidenz-Score gegen diese Labels: Sensitivität, Spezifität, Precision, F1 und ROC-AUC.
+- „validierung --csv <pfad>“ exportiert den Referenzdatensatz mit Scores — Grundlage für externe Labels (z. B. Abgleich mit bekannten Variablenkatalogen).
+- Hinweis: Die Metriken messen die Trennung „interessant“ vs. „verworfen“ Ihres Reviews, nicht die absolute Entdeckungsrate neuer Objekte.
+
+## Menschliches Review
+- Checkliste, Zweitprüfung mit Cohen's Kappa und Audit-Trail (Kapitel 5) schliessen die wissenschaftliche Absicherung ab: Die Maschine priorisiert, der Mensch entscheidet.""",
     },
 ]
 

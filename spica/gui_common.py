@@ -34,21 +34,18 @@ ERSTELLER = "CHFDev \u2013 Christian Franke"
 
 # --- Zeitintervalle (ms bzw. s) ----------------------------------------------
 POLL_INTERVALL_MS = 100            # Queue-Polling der GUI
-SCANMAP_TICK_MS = 120              # Animations-Tick (Scan aktiv / Marker vorhanden)
-SCANMAP_TICK_LEERLAUF_MS = 500     # gedrosselter Tick im Leerlauf
-SCANMAP_STATUS_INTERVALL_S = 2.0   # Kachelstatus aus der DB nachladen
 START_VERZOEGERUNG_MS = 500        # Auto-Backup + Update-Check nach Start
 BEENDEN_NACH_UPDATE_MS = 300       # Verzoegerung vor Beenden nach Update-Download
 
-# --- Scan-Animation -----------------------------------------------------------
-SCANMAP_BREITE = 512
-SCANMAP_HOEHE = 256
-
 # --- Farben -------------------------------------------------------------------
-FARBE_WARNUNG = "#e0a030"
-FARBE_FEHLER = "#a53f3f"
-FARBE_FEHLER_HOVER = "#8a3232"
-FARBE_GRAU = "gray"
+# Semantische Farben als (hell, dunkel)-Tupel: customtkinter loest Tupel
+# automatisch nach dem aktuellen Appearance-Mode auf. Die Hell-Varianten
+# sind bewusst dunkler gewoehlt, damit die Schrift auf hellem Grund
+# kontrastreich (WCAG-lesbar) bleibt.
+FARBE_WARNUNG = ("#8a5a00", "#e0a030")
+FARBE_FEHLER = ("#a53f3f", "#c05050")
+FARBE_FEHLER_HOVER = ("#8a3232", "#a84444")
+FARBE_GRAU = ("#4a4a4a", "gray")
 FARBE_NAV_AKTIV = ("#3b8ed0", "#1f6aa5")
 FARBE_NAV_INAKTIV = ("#3a3a3a", "#2b2b2b")
 

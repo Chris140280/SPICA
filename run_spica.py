@@ -11,6 +11,8 @@ Einstiegspunkt mit Kommandozeile:
   py run_spica.py cutouts --limit 20                 # Vorschaubilder fuer Top-20-Kandidaten
   py run_spica.py var --id 42                        # Variabilitaet eines Kandidaten pruefen
   py run_spica.py report                             # HTML/CSV-Report erzeugen
+  py run_spica.py fdr                                # FDR-q-Werte aktualisieren
+  py run_spica.py validierung [--csv pfad]           # Validierung gegen Review-Labels
   py run_spica.py status                             # Statistik der Datenbank anzeigen
   py run_spica.py gui                                # grafische Oberflaeche (oder: py spica_gui.py)
 """
@@ -100,6 +102,16 @@ def main():
     sub.add_parser("mlrank",
                    help="Optionales ML-Ranking (Isolation Forest) anzeigen")
 
+    sub.add_parser("fdr",
+                   help="FDR-q-Werte (Multiple-Testing-Korrektur) aktualisieren")
+
+    p_val = sub.add_parser("validierung",
+                           help="Validierung gegen den annotierten Referenzdatensatz")
+    p_val.add_argument("--schwelle", type=float, default=None,
+                       help="Score-Schwelle (Default: config.validierung_score_schwelle)")
+    p_val.add_argument("--csv", type=str, default=None,
+                       help="Referenzdatensatz mit Scores als CSV exportieren")
+
     p_tycho = sub.add_parser("tycho", help="Lokalen Tycho-2-Katalog verwalten")
     p_tycho.add_argument("--download", action="store_true",
                          help="Katalog einmalig via Vizier herunterladen")
@@ -142,6 +154,55 @@ def main():
         pfad = erstelle_report(config, db)
         db.close()
         print(f"Report geschrieben: {pfad}")
+        return
+
+    if args.befehl == "fdr":
+        from spica.fdr import q_werte_aktualisieren
+        db = Datenbank(config.datenbank_pfad)
+        stats = q_werte_aktualisieren(db, config)
+        db.close()
+        if not stats["aktiv"]:
+            print("FDR-Korrektur ist deaktiviert (config.fdr_aktiv=False).")
+        else:
+            print(f"FDR-Korrektur nach Benjamini-Hochberg (alpha={config.fdr_alpha:g}):")
+            print(f"  Farb-Tests:     {stats['farb_n']:5d} p-Werte, "
+                  f"{stats['farb_signifikant']:5d} signifikant (q < alpha)")
+            print(f"  Variabilitaet:  {stats['var_n']:5d} p-Werte, "
+                  f"{stats['var_signifikant']:5d} signifikant (q < alpha)")
+        return
+
+    if args.befehl == "validierung":
+        import math
+        from spica.validierung import (validierung_bericht, referenzdatensatz,
+                                       referenz_csv)
+        db = Datenbank(config.datenbank_pfad)
+        bericht = validierung_bericht(db, config, schwelle=args.schwelle)
+
+        def fmt(wert):
+            return "n/a" if not math.isfinite(wert) else f"{wert:.3f}"
+
+        print(f"Validierung gegen den annotierten Referenzdatensatz "
+              f"(Score-Schwelle={bericht['schwelle']:g}):")
+        print(f"  Annotierte Kandidaten: {bericht['n_gesamt']} "
+              f"({bericht['n_positiv']} interessant, "
+              f"{bericht['n_negativ']} verworfen)")
+        if bericht["n_gesamt"] == 0:
+            print("  Keine annotierten Kandidaten - bitte zuerst Kandidaten "
+                  "im Review als 'interessant' oder 'verworfen' bewerten.")
+        else:
+            print(f"  Konfusionsmatrix: TP={bericht['tp']} FN={bericht['fn']} "
+                  f"FP={bericht['fp']} TN={bericht['tn']}")
+            print(f"  Sensitivitaet (Recall): {fmt(bericht['sensitivitaet'])}")
+            print(f"  Spezifitaet:            {fmt(bericht['spezifizitaet'])}")
+            print(f"  Precision:              {fmt(bericht['precision'])}")
+            print(f"  F1:                     {fmt(bericht['f1'])}")
+            print(f"  ROC-AUC (ueber alle Schwellen): {fmt(bericht['roc_auc'])}")
+            print(f"  Hinweis: {bericht['hinweis']}")
+        if args.csv:
+            rows = referenzdatensatz(db)
+            pfad = referenz_csv(rows, args.csv, config)
+            print(f"Referenzdatensatz exportiert: {pfad} ({len(rows)} Zeilen)")
+        db.close()
         return
 
     if args.befehl == "tycho":

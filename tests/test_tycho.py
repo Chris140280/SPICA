@@ -58,11 +58,16 @@ def test_kegelsuche_filtert_exakt_am_rand(tmp_path):
     assert tab is not None and len(tab) == 2
 
 
-def test_nicht_verfuegbar_ohne_datei(tmp_path):
+def test_nicht_verfuegbar_ohne_datei(tmp_path, monkeypatch):
     cfg = SpicaConfig()
     cfg.tycho_pfad = str(tmp_path / "gibt_es_nicht.csv")
     cfg.tycho_download_aktiv = False
     tycho = TychoKatalog(cfg)
+    # Suchpfade auf nur den (nicht existierenden) Config-Pfad beschraenken,
+    # damit der Test nicht ueber den Quellbaum-Fallback die echte
+    # data/tycho2.csv findet.
+    monkeypatch.setattr(tycho, "_suchpfade",
+                        lambda: [tmp_path / "gibt_es_nicht.csv"])
     assert not tycho.verfuegbar()
     tab, ok = tycho.abfrage(
         SkyCoord(ra=10.0 * u.deg, dec=20.0 * u.deg, frame="icrs"), 1.0 * u.arcmin)

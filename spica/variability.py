@@ -41,7 +41,10 @@ def analysiere_detektionen(detektionen: Table, config: SpicaConfig) -> dict:
 
     Liefert ein Dict mit:
       n_epochen, zeitraum_tage, baender {band: {n, std, min, max, chi2_red,
-      chi2_p, stetson_j}}, max_std, var_chi2, var_stetson, variabel
+      chi2_p, stetson_j}}, max_std, var_chi2, var_stetson, var_p, variabel
+
+    var_p ist der kleinste Chi²-p-Wert ueber die Baender mit genug Epochen
+    (Grundlage fuer die FDR-Korrektur, siehe spica/fdr.py).
 
     Die Signifikanzkennzahlen (chi²/Stetson-J gegen die photometrischen
     Fehler) werden immer berechnet; ob sie zusaetzlich die Entscheidung
@@ -54,6 +57,7 @@ def analysiere_detektionen(detektionen: Table, config: SpicaConfig) -> dict:
         "max_std": 0.0,
         "var_chi2": 0.0,
         "var_stetson": 0.0,
+        "var_p": float("nan"),
         "variabel": False,
     }
     if detektionen is None or len(detektionen) == 0:
@@ -82,6 +86,7 @@ def analysiere_detektionen(detektionen: Table, config: SpicaConfig) -> dict:
     max_std = 0.0
     max_chi2 = 0.0
     max_stetson = 0.0
+    min_p = float("nan")
     signifikant_variabel = False
     for fid, band in FILTER_ID_BAND.items():
         maske = (filter_id == fid) & np.isfinite(mag)
@@ -108,6 +113,8 @@ def analysiere_detektionen(detektionen: Table, config: SpicaConfig) -> dict:
                 max_chi2 = max(max_chi2, chi2_red)
             if np.isfinite(j):
                 max_stetson = max(max_stetson, j)
+            if np.isfinite(chi2_p):
+                min_p = chi2_p if not np.isfinite(min_p) else min(min_p, chi2_p)
             if config.variabilitaet_signifikanz_aktiv:
                 if ((np.isfinite(chi2_p)
                      and chi2_p < config.variabilitaet_p_schwelle)
@@ -118,6 +125,7 @@ def analysiere_detektionen(detektionen: Table, config: SpicaConfig) -> dict:
     ergebnis["max_std"] = max_std
     ergebnis["var_chi2"] = max_chi2
     ergebnis["var_stetson"] = max_stetson
+    ergebnis["var_p"] = min_p
     ergebnis["variabel"] = bool(
         max_std > config.variabilitaet_schwelle_mag) or signifikant_variabel
     return ergebnis
