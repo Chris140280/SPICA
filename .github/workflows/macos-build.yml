@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   build:
-    # macos-14 ist ein Apple-Silicon-(arm64-)Runner
-    runs-on: macos-14
+    # macos-15 ist ein Apple-Silicon-(arm64-)Runner (M1, 7 GB RAM)
+    runs-on: macos-15
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v4
