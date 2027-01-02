@@ -1,0 +1,2 @@
+# Shell-Skripte immer mit LF-Zeilenenden auschecken (macOS/Linux bash)
+*.sh text eol=lf
